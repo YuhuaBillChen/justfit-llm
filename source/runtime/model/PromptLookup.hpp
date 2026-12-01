@@ -13,6 +13,7 @@ namespace justfit::model {
 struct LookupProposal {
   std::array<uint32_t,15> tokens;
   uint32_t match = 0, valid = 0, replaced = 0;
+  size_t source = 0;
 };
 inline LookupProposal lookupProposal(std::span<const uint32_t> history,
     std::span<const uint32_t> draft, uint32_t nmin=6, uint32_t nmax=12,
@@ -30,6 +31,7 @@ inline LookupProposal lookupProposal(std::span<const uint32_t> history,
     if (match>=nmin && match>=out.match) { out.match=match;bestEnd=end; }
   }
   if (!out.match) return out;
+  out.source = bestEnd + 1;
   out.valid=std::min<size_t>(15,last-bestEnd);
   uint32_t agree=0;
   while (agree<std::min(7u,out.valid) && draft[agree]==history[bestEnd+1+agree]) ++agree;

@@ -264,11 +264,8 @@ async fn post_inner(
                     continue;
                 }
                 let signature = if omitted && item["type"] == "reasoning" {
-                    codec.encode(
-                        collected.response["choices"][0]["message"]["reasoning_content"]
-                            .as_str()
-                            .unwrap_or(""),
-                    )?
+                    // Each thinking block signs its own text, as the streamed blocks do.
+                    codec.encode(item["summary"][0]["text"].as_str().unwrap_or(""))?
                 } else {
                     String::new()
                 };

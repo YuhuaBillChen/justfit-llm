@@ -254,6 +254,10 @@ public:
   // Takes back the disk copy of a state at `tokens` that an earlier process
   // recorded in a persistent tier's file. A cached state holds a complete
   // draft window, so its lengths follow from its boundary.
+  // The state file (null without a disk tier).
+  [[nodiscard]] std::shared_ptr<SlotFile> file() const noexcept { return file_; }
+  // A model whose lane state is not a Qwen state takes its disk copies back itself.
+  std::function<std::shared_ptr<const CompositeState>(const SlotRecord &, uint32_t)> adoptOverride;
   [[nodiscard]] std::shared_ptr<const CompositeState> adopt(const SlotRecord &record,
                                                             uint32_t tokens);
 

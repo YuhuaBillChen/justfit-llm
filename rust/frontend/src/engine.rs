@@ -250,7 +250,8 @@ impl Ticket {
         if frame.kind==justfit_native_client_prototype::MASK {
             let grammar=self.grammar.clone().ok_or_else(||failed("native requested an unconfigured grammar"))?;
             let id=self.id;let mask_id=u64_at(&frame.payload,8)?;let count=u32_at(&frame.payload,20)? as usize;
-            if u64_at(&frame.payload,0)?!=id || u32_at(&frame.payload,16)?!=7760 || count>=9 || frame.payload.len()!=24+count*4 { return Err(failed("invalid native mask request")); }
+            let words=grammar.lock().map_err(|_|failed("grammar unavailable"))?.words() as u32;
+            if u64_at(&frame.payload,0)?!=id || u32_at(&frame.payload,16)?!=words || count>=9 || frame.payload.len()!=24+count*4 { return Err(failed("invalid native mask request")); }
             let simulation=(0..count).map(|i|u32_at(&frame.payload,24+i*4)).collect::<Result<Vec<_>>>()?;
             self.pending_mask=Some(PendingMask(tokio::task::spawn_blocking(move || {
                 let payload=grammar.lock().map_err(|_|failed("grammar unavailable"))?.masks(id,mask_id,&simulation)?;
@@ -262,7 +263,8 @@ impl Ticket {
             // A draft tree's rows and their parents (masks_tree): the masks before the anchor and after each row's path.
             let grammar=self.grammar.clone().ok_or_else(||failed("native requested an unconfigured grammar"))?;
             let id=self.id;let mask_id=u64_at(&frame.payload,8)?;let rows=u32_at(&frame.payload,20)? as usize;
-            if u64_at(&frame.payload,0)?!=id || u32_at(&frame.payload,16)?!=7760 || rows==0 || rows>16 || frame.payload.len()!=24+rows*8 { return Err(failed("invalid native tree mask request")); }
+            let words=grammar.lock().map_err(|_|failed("grammar unavailable"))?.words() as u32;
+            if u64_at(&frame.payload,0)?!=id || u32_at(&frame.payload,16)?!=words || rows==0 || rows>16 || frame.payload.len()!=24+rows*8 { return Err(failed("invalid native tree mask request")); }
             let tokens=(0..rows).map(|i|u32_at(&frame.payload,24+i*4)).collect::<Result<Vec<_>>>()?;
             let parents=(0..rows).map(|i|u32_at(&frame.payload,24+(rows+i)*4)).collect::<Result<Vec<_>>>()?;
             self.pending_mask=Some(PendingMask(tokio::task::spawn_blocking(move || {

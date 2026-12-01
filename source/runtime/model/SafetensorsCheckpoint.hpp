@@ -5,7 +5,9 @@
 
 #include <filesystem>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace justfit::model {
 
@@ -20,6 +22,8 @@ public:
   ~SafetensorsCheckpoint();
   [[nodiscard]] const SourceTensor *find(std::string_view name) const noexcept;
   [[nodiscard]] const SourceTensor &require(std::string_view name) const;
+  // Every tensor name of every shard, in name order.
+  [[nodiscard]] std::vector<std::string> names() const;
   void checkUnchanged() const;
 private:
   struct Impl;

@@ -64,6 +64,10 @@ struct VisionWeights final {
 inline constexpr uint32_t kImagePatchPixels = 16;
 inline constexpr uint32_t kImageChannels = 3;
 inline constexpr uint32_t kMaximumImagePatches = 16384;
+// Inkling 2's tower: 20-pixel native patches merged 2x2, its own patch
+// limit (the one above stays Qwen's).
+inline constexpr uint32_t kInklingImagePatchPixels = 20;
+inline constexpr uint32_t kMaximumInklingImagePatches = 32768;
 [[nodiscard]] constexpr uint64_t imagePixelBytes(uint32_t gridHeight,
                                                  uint32_t gridWidth) noexcept {
   return uint64_t{gridHeight} * kImagePatchPixels * gridWidth *

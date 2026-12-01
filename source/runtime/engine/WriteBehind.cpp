@@ -33,6 +33,7 @@ bool WriteBehind::settle(PersistStatus status) {
     return true;
   case PersistStatus::Started:
   case PersistStatus::Busy:
+  case PersistStatus::Deferred:
     return false;
   }
   return false;
@@ -40,13 +41,21 @@ bool WriteBehind::settle(PersistStatus status) {
 
 bool WriteBehind::run(double now) {
   stalled_ = false;
+  deferredUntil_ = 0.0;
   if (!cache_.persistent())
     return false;
   sampleWrites(now);
   bool settled = false;
   while (!waiting_.empty() && waiting_.front().due <= now && !limited_) {
     const uint64_t block = waiting_.front().block;
-    if (!settle(cache_.persist(block))) {
+    const PersistStatus status = cache_.persist(block);
+    if (status == PersistStatus::Deferred) {
+      ++counters_.deferrals;
+      deferredUntil_ = now + kDeferMilliseconds;
+      stalled_ = true;
+      break;
+    }
+    if (!settle(status)) {
       stalled_ = true;
       break;
     }
@@ -69,8 +78,10 @@ bool WriteBehind::flush() {
 }
 
 std::optional<double> WriteBehind::nextWakeup() const {
-  if (waiting_.empty() || stalled_)
+  if (waiting_.empty())
     return std::nullopt;
+  if (stalled_)
+    return deferredUntil_ > 0.0 ? std::optional<double>(deferredUntil_) : std::nullopt;
   const double due = waiting_.front().due;
   // A limit reached is looked at again with the next sample.
   return limited_ ? std::max(due, written_.back().first + kSampleMilliseconds) : due;
@@ -78,6 +89,8 @@ std::optional<double> WriteBehind::nextWakeup() const {
 
 WriteBehindSnapshot WriteBehind::snapshot() const noexcept {
   WriteBehindSnapshot result = counters_;
+  result.hourlyBytes = hourlyBytes_;
+  result.limited = limited_;
   result.waiting = static_cast<uint32_t>(waiting_.size());
   return result;
 }
@@ -88,7 +101,8 @@ void WriteBehind::sampleWrites(double now) {
     written_.emplace_back(now, written);
   while (written_.size() > 1 && now - written_[1].first >= kHourMilliseconds)
     written_.pop_front();
-  limited_ = written - written_.front().second >= hourlyBytes_;
+  // The persistent window (DiskBudget) counts this and earlier processes.
+  limited_ = cache_.lastHourWrittenBytes() >= hourlyBytes_;
 }
 
 } // namespace justfit::engine

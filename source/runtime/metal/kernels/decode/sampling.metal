@@ -1044,7 +1044,7 @@ kernel void draft_select_top16_sharded(
     device const float *logits [[buffer(0)]],
     device uint *partial_ids [[buffer(1)]],
     device float *partial_values [[buffer(2)]],
-    constant uint &vocabulary [[buffer(3)]],
+    constant DraftTop16Params &params [[buffer(3)]],
     uint group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1058,10 +1058,10 @@ kernel void draft_select_top16_sharded(
   uint local = group % (Positions * Shards);
   uint position = local / Shards;
   uint shard = local % Shards;
-  ulong row_start = (ulong(batch) * Rows + position + 1) * vocabulary;
-  uint shard_tokens = (vocabulary + Shards - 1) / Shards;
-  uint begin = min(shard * shard_tokens, vocabulary);
-  uint end = min(begin + shard_tokens, vocabulary);
+  ulong row_start = (ulong(batch) * Rows + position + 1) * params.stride;
+  uint shard_tokens = (params.valid_tokens + Shards - 1) / Shards;
+  uint begin = min(shard * shard_tokens, params.valid_tokens);
+  uint end = min(begin + shard_tokens, params.valid_tokens);
   // Vector loads require 16-byte alignment. Handle the shard's unaligned head
   // and tail with scalar inserts; the logits binding must also be aligned.
   uint head = uint((VectorTokens - (row_start + begin) % VectorTokens) %
@@ -1323,8 +1323,10 @@ kernel void draft_select_dflash(
     device const float *edges =
         tables + (position * Candidates + predecessor_index) * Candidates;
     float scores[Candidates];
-    for (uint i = 0; i < Candidates; ++i)
-      scores[i] = unary[position * Candidates + i] + edges[i];
+    for (uint i = 0; i < Candidates; ++i) {
+      float score = unary[position * Candidates + i] + edges[i];
+      scores[i] = params.softcap > 0.0f ? params.softcap * precise::tanh(score / params.softcap) : score;
+    }
     uint selected = 0;
     if (sampling) {
       float maximum = scores[0];

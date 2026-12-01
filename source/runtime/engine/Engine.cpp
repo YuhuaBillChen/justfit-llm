@@ -150,6 +150,14 @@ void Engine::submit(EngineRequest value) {
   if (!value.images.empty() && !config_.maxImagePatches) {
     throw std::invalid_argument("this model is serving without vision");
   }
+  // A frame's image geometry is the model's own: an old frame is never read
+  // as an Inkling image of zero extents.
+  if (!value.images.empty() && config_.inklingImages != bool(value.flags & RequestInklingImages))
+    throw std::invalid_argument(config_.inklingImages
+        ? "Inkling image requests need the RequestInklingImages frame flag (20-pixel patches and pixel extents)"
+        : "the frame's Inkling image flag does not match this model's vision tower");
+  if (!value.images.empty() && config_.inklingImages && !config_.inklingImageEncoder)
+    throw std::invalid_argument("Inkling image encoding is not implemented yet");
   // The protocol bounds an image by the most patches the vision encoder
   // takes; the server's pixel cap may allow fewer.
   if (std::any_of(value.images.begin(), value.images.end(),
@@ -236,6 +244,7 @@ bool Engine::tick(double now) {
     progressed = true;
   }
   progressed = pollRestores(now) || progressed;
+  cache_.trimHostStates();
   progressed = writeBehind_.run(now) || progressed;
   // The earliest submitted and the earliest admitted of the lanes with work
   // in flight.

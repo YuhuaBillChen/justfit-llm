@@ -327,11 +327,12 @@ mod https_contract {
         let chunk=4*1024*1024;let limit=PARALLEL_MIN+12345;let count=limit.div_ceil(chunk);
         let data:Vec<u8>=(0..limit).map(|i|(i.wrapping_mul(2654435761)>>13) as u8).collect();let pin=format!("{:x}",Sha256::digest(&data));
         let seg=|i:u64|segment_path(&path,i);let none_left=||(0..count).all(|i|!seg(i).exists());
-        // First run: ranges stop halfway with a transient error, 2 x count times in all.
-        let failures=AtomicUsize::new(0);
+        // First run: every range stops halfway with a transient error twice, then completes.
+        let failures=std::sync::Mutex::new(std::collections::HashMap::<u64,u32>::new());
         let range=|segment:&Path,start:u64,end:u64|->Result<u64>{
             let have=fs::metadata(segment).map(|m|m.len()).unwrap_or(0);let mut file=fs::OpenOptions::new().append(true).create(true).open(segment)?;
-            let stop=if failures.fetch_add(1,Ordering::Relaxed)<2*count as usize{start+have+(end-start-have)/2}else{end};
+            let failed={let mut map=failures.lock().unwrap();let n=map.entry(start).or_insert(0);*n+=1;*n<=2};
+            let stop=if failed{start+have+(end-start-have)/2}else{end};
             file.write_all(&data[(start+have) as usize..stop as usize])?;
             if stop<end{return Err("HTTPS body interrupted; owned partial retained".into());}Ok(end-start)
         };

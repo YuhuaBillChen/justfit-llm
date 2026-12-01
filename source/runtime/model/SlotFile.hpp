@@ -3,8 +3,13 @@
 
 #include "Checked.hpp"
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -12,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -27,6 +33,67 @@ namespace justfit::model {
 class DiskBudget final {
 public:
   explicit DiskBudget(uint64_t capacityBytes) noexcept : capacity_(capacityBytes) {}
+  ~DiskBudget() {
+    if (windowFd_ >= 0) {
+      ::fsync(windowFd_);
+      ::close(windowFd_);
+    }
+  }
+  // Keeps the last hour's per-minute counts in `path` (a persistent cache's
+  // directory): what an earlier process recorded within the hour is counted
+  // again, by wall-clock minute. False when the file cannot be used.
+  bool attachWindow(const std::filesystem::path &path) noexcept {
+    std::lock_guard lock(minutesMutex_);
+    if (windowFd_ >= 0)
+      return true;
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0)
+      return false;
+    WindowFile file{};
+    const int64_t now = minuteNow();
+    if (::pread(fd, &file, sizeof(file), 0) == ssize_t(sizeof(file)) &&
+        std::memcmp(file.magic, kWindowMagic, sizeof(file.magic)) == 0) {
+      for (size_t i = 0; i < minuteBytes_.size(); ++i) {
+        const int64_t stamp = file.stamps[i];
+        if (now - stamp < 0 || now - stamp >= int64_t(minuteBytes_.size()))
+          continue;
+        const size_t index = size_t(stamp % int64_t(minuteBytes_.size()));
+        if (minuteStamp_[index] != stamp) {
+          minuteStamp_[index] = stamp;
+          minuteBytes_[index] = 0;
+        }
+        minuteBytes_[index] += file.bytes[i];
+        windowRestoredBytes_ += file.bytes[i];
+      }
+      windowRestored_ = true;
+    }
+    windowFd_ = fd;
+    windowPath_ = path.string();
+    saveWindowLocked();
+    return true;
+  }
+  // The first minute of the window that holds writes (epoch seconds; 0 when none).
+  [[nodiscard]] int64_t windowStartEpochSeconds() const noexcept {
+    const int64_t now = minuteNow();
+    std::lock_guard lock(minutesMutex_);
+    int64_t first = 0;
+    for (size_t i = 0; i < minuteBytes_.size(); ++i)
+      if (minuteBytes_[i] && now - minuteStamp_[i] < int64_t(minuteBytes_.size()) && (!first || minuteStamp_[i] < first))
+        first = minuteStamp_[i];
+    return first * 60;
+  }
+  [[nodiscard]] bool windowRestored() const noexcept {
+    std::lock_guard lock(minutesMutex_);
+    return windowRestored_;
+  }
+  [[nodiscard]] uint64_t windowRestoredBytes() const noexcept {
+    std::lock_guard lock(minutesMutex_);
+    return windowRestoredBytes_;
+  }
+  [[nodiscard]] std::string windowPath() const {
+    std::lock_guard lock(minutesMutex_);
+    return windowPath_;
+  }
   [[nodiscard]] uint64_t capacityBytes() const noexcept { return capacity_; }
   [[nodiscard]] uint64_t usedBytes() const noexcept {
     return used_.load(std::memory_order_relaxed);
@@ -49,6 +116,16 @@ public:
   [[nodiscard]] uint64_t writtenBytes() const noexcept {
     return written_.load(std::memory_order_relaxed);
   }
+  // Bytes written in the last 60 minutes (whole minutes of the steady clock).
+  [[nodiscard]] uint64_t lastHourWrittenBytes() const noexcept {
+    const int64_t now = minuteNow();
+    std::lock_guard lock(minutesMutex_);
+    uint64_t total = 0;
+    for (size_t i = 0; i < minuteBytes_.size(); ++i)
+      if (now - minuteStamp_[i] < int64_t(minuteBytes_.size()))
+        total += minuteBytes_[i];
+    return total;
+  }
   // Bytes the budget's files occupy on disk: the slots written since their
   // blocks last went back.
   [[nodiscard]] uint64_t fileBytes() const noexcept {
@@ -57,6 +134,47 @@ public:
 
 private:
   friend class SlotFile;
+  // Wall-clock minutes: the window is continued across processes.
+  static int64_t minuteNow() noexcept {
+    return std::chrono::duration_cast<std::chrono::minutes>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+  }
+  static constexpr char kWindowMagic[8] = {'I', 'N', 'K', 'W', 'I', 'N', '0', '1'};
+  struct WindowFile {
+    char magic[8];
+    int64_t stamps[60];
+    uint64_t bytes[60];
+  };
+  void saveWindowLocked() noexcept {
+    if (windowFd_ < 0)
+      return;
+    WindowFile file{};
+    std::memcpy(file.magic, kWindowMagic, sizeof(file.magic));
+    for (size_t i = 0; i < minuteBytes_.size(); ++i) {
+      file.stamps[i] = minuteStamp_[i];
+      file.bytes[i] = minuteBytes_[i];
+    }
+    static_cast<void>(::pwrite(windowFd_, &file, sizeof(file), 0));
+  }
+  void noteWritten(uint64_t bytes) noexcept {
+    written_.fetch_add(bytes, std::memory_order_relaxed);
+    const int64_t now = minuteNow();
+    std::lock_guard lock(minutesMutex_);
+    const size_t index = size_t(now % int64_t(minuteBytes_.size()));
+    if (minuteStamp_[index] != now) {
+      minuteStamp_[index] = now;
+      minuteBytes_[index] = 0;
+    }
+    minuteBytes_[index] += bytes;
+    saveWindowLocked();
+  }
+  int windowFd_ = -1;
+  std::string windowPath_;
+  bool windowRestored_ = false;
+  uint64_t windowRestoredBytes_ = 0;
+  mutable std::mutex minutesMutex_;
+  std::array<uint64_t, 60> minuteBytes_{};
+  std::array<int64_t, 60> minuteStamp_{};
   uint64_t capacity_;
   std::atomic<uint64_t> used_{0};
   std::atomic<uint64_t> read_{0};
@@ -207,6 +325,9 @@ public:
   // The process is ending: a slot dropped from now on keeps its blocks and
   // its record for the next one.
   void seal() noexcept;
+  // The bytes the budget's files wrote in the last hour, and the free bytes of the file's volume.
+  [[nodiscard]] uint64_t lastHourWrittenBytes() const noexcept;
+  [[nodiscard]] uint64_t freeBytes() const noexcept;
   // The spans total at most one slot and stay valid until the operation is
   // ready. A write stores them in order from the start of the slot and zeros
   // the rest; a read fills them from the start of the slot. A write is null

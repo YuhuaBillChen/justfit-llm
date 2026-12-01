@@ -67,7 +67,8 @@ makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
 // of it; a change to what a copy holds bumps the cache's format instead.
 [[nodiscard]] std::string
 persistentCacheNamespace(const RuntimeCacheIdentity &identity,
-                         const model::CompositeStateLayout &states);
+                         const model::CompositeStateLayout &states,
+                         std::string_view stateGeometry = {});
 
 // A persistent cache tier's directory, and the files of its KV pages and
 // states there.

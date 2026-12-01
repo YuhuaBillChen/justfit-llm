@@ -22,12 +22,23 @@ namespace justfit::ops {
 class AneFfn;
 } // namespace justfit::ops
 
+namespace justfit::inkling {
+class InklingCore;
+} // namespace justfit::inkling
+
 namespace justfit::model {
 
 class QwenStateStorage;
 class VisionLoader;
 
 using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights>;
+
+// Allocated weight bytes of an Inkling model (InklingRuntime.cpp).
+[[nodiscard]] uint64_t inklingWeightBytes(const inkling::InklingCore &core) noexcept;
+// One lane's serialized state (StateTrans) and the geometry a disk copy of it
+// depends on, for the state slot size and the persistent-cache namespace.
+[[nodiscard]] uint64_t inklingStateBytes(const inkling::InklingCore &core, kv::Format format) noexcept;
+[[nodiscard]] std::string inklingStateGeometry(const inkling::InklingCore &core, kv::Format format);
 
 struct LoadedModel final {
   ModelDescriptor descriptor;
@@ -37,6 +48,12 @@ struct LoadedModel final {
   DFlashDraftWeights draft;
   QwenVisionWeights vision;
   std::string manifestFingerprintSha256;
+  // An Inkling 2 model runs on its own core instead of the Qwen target,
+  // draft and vision weights above, which stay empty.
+  std::shared_ptr<inkling::InklingCore> inkling;
+  // An Inkling model's vision tower: views of the vision/model.bin
+  // component's sections in InklingVisionLoader order, empty without vision.
+  std::vector<metal::MetalBuffer> inklingVision;
 
   [[nodiscard]] const std::string &name() const noexcept {
     return descriptor.name;
@@ -53,11 +70,15 @@ struct LoadedModel final {
     return descriptor.capabilities.maximumContextTokens;
   }
   [[nodiscard]] uint64_t targetActualAllocatedBytes() const noexcept {
+    if (inkling)
+      return inklingWeightBytes(*inkling);
     return std::visit([](const auto &weights) {
       return weights.actualAllocatedBytes;
     }, target);
   }
   [[nodiscard]] const std::string &targetManifestFingerprint() const noexcept {
+    if (inkling)
+      return manifestFingerprintSha256;
     return std::visit([](const auto &weights) -> const std::string & {
       return weights.manifestFingerprintSha256;
     }, target);

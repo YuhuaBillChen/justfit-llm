@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Read, path::{Component, Path, PathBuf}};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-pub const VERSION:&str="2.7.0";
+pub const VERSION:&str="2.8.0";
 pub(crate) fn digest(path: &Path) -> Result<String> {
     let mut input=fs::File::open(path)?;
     let mut hash=Sha256::new();let mut bytes=[0u8;65536];

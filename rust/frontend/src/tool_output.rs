@@ -100,6 +100,12 @@ impl Projector {
         if let Some(end)=self.pending.find('>').filter(|i|self.pending[..*i].chars().count()<=256){let name=self.pending[..end].to_string();self.pending=self.pending[end+1..].to_string();Some(name)}
         else if self.pending.chars().count()<=256{None}else{Some(String::new())}
     }
+    /// Inkling 2 writes a whole call as typed JSON: project it as one call.
+    pub fn invoke(&mut self,name:&str,arguments:&Value)->Vec<Event> {
+        let mut events=Vec::new();self.begin_call(name.to_string(),true,&mut events);
+        let text=encoded(arguments);self.argument(text[1..text.len()-1].to_string(),&mut events);
+        self.finish_call(&mut events);self.state=State::Content;events
+    }
     pub fn put(&mut self,text:&str)->Vec<Event> {
         self.pending.push_str(text);let mut events=Vec::new();
         while !self.pending.is_empty() {

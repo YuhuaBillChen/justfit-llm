@@ -77,7 +77,9 @@ CacheAdoption Cache::adopt(std::vector<PersistedKv> blocks, std::vector<Persiste
   // A state comes back with its whole chain; a block only for a state.
   std::vector<std::pair<StateLabel, size_t>> kept;
   for (size_t index = 0; index < states.size(); ++index) {
-    const auto label = decodeLabel<StateLabel>(states[index].label);
+    // A model may append its own fields after the StateLabel (Inkling: generation, digest).
+    const auto label = decodeLabel<StateLabel>(std::span<const std::byte>(states[index].label)
+                                                   .first(std::min(states[index].label.size(), sizeof(StateLabel))));
     if (label)
       highestId = std::max(highestId, label->block);
     const auto block = label ? recorded.find(label->block) : recorded.end();
@@ -877,6 +879,8 @@ Cache::LeafReclaim Cache::demoteKv(uint64_t block) {
   // goes like any leaf nothing needs.
   if (!kvNeededByState(block))
     return LeafReclaim::Impossible;
+  if (modelBusy_ && modelBusy_())
+    ++kvTier_.kvEvictionStartedWhileBusy;
   auto transfer = tier_->demote(kv_.page(block), slot, completionNotifier_);
   if (!transfer) {
     ++kvTier_.demotionsRefused;
@@ -898,18 +902,19 @@ void Cache::labelKv(uint64_t block, const std::shared_ptr<KvDiskSlot> &slot) {
   tier_->label(slot, encodeLabel(label));
 }
 
-std::shared_ptr<KvDiskSlot> Cache::acquireDiskSlot(bool inUse) {
+std::shared_ptr<KvDiskSlot> Cache::acquireDiskSlot(
+    bool inUse, std::span<const uint64_t> protectedChain) {
   for (;;) {
     if (auto slot = tier_->acquireSlot())
       return slot;
-    if (!freeDiskSpace(inUse))
+    if (!freeDiskSpace(inUse, protectedChain))
       return {};
   }
 }
 
-bool Cache::freeDiskSpace(bool inUse) {
+bool Cache::freeDiskSpace(bool inUse, std::span<const uint64_t> protectedChain) {
   if (persistent_)
-    return dropUnneededCopy() || dropOldestPoint(inUse);
+    return dropUnneededCopy(protectedChain) || dropOldestPoint(inUse);
   // A redundant copy loses nothing: its data stays in RAM.
   const auto kvDuplicate = kv_.diskCandidate(true);
   const auto stateDuplicate = states_.diskCandidate(true);
@@ -958,8 +963,8 @@ bool Cache::dropOldestPoint(bool inUse) {
   return true;
 }
 
-bool Cache::dropUnneededCopy() {
-  const auto unneeded = kv_.unneededCopy();
+bool Cache::dropUnneededCopy(std::span<const uint64_t> protectedChain) {
+  const auto unneeded = kv_.unneededCopy(protectedChain);
   if (!unneeded)
     return false;
   if (kv_.page(unneeded->id) != KvCache::noPage)
@@ -1048,6 +1053,8 @@ bool Cache::pollTransfers() {
     kv_.setTransferring(block, false);
     if (written) {
       ++kvTier_.copies;
+      if (modelBusy_ && modelBusy_())
+        ++kvTier_.kvCopiesLandedWhileBusy;
     } else {
       ++kvTier_.copyFailures;
       kv_.setSlot(block, nullptr);
@@ -1069,6 +1076,15 @@ PersistStatus Cache::persist(uint64_t block) {
   if (!kv_.contains(block) || !states_.ordinary(block) ||
       (superseded(block) && kv_.chainLength(block) * KvCache::pageTokens < kKeepSupersededTokens))
     return PersistStatus::Unneeded;
+  // Without a state the next process can read, the chain restores nothing:
+  // no KV copy for it (Inkling's host-memory lane states).
+  if (states_.deferred(block))
+    return PersistStatus::Deferred;
+  // No KV copy starts while the model serves or within its hold-off.
+  if (modelQuiet_ && !modelQuiet_())
+    return PersistStatus::Deferred;
+  if (!states_.writable(block))
+    return PersistStatus::Refused;
   if (!kvTierWritable())
     return PersistStatus::Refused;
   const KvCache::Chain chain = kv_.chain(block);
@@ -1087,11 +1103,15 @@ PersistStatus Cache::persist(uint64_t block) {
     // Only a resident block lacks a disk copy.
     if (!restores_.empty() || copies_.size() >= kCopies || !tier_->canDemote())
       return inFlight ? PersistStatus::Started : PersistStatus::Busy;
-    std::shared_ptr<KvDiskSlot> slot = acquireDiskSlot(false);
+    // Earlier batches can have landed before the state pins the chain.
+    // This background write must not take back its own disk copies.
+    std::shared_ptr<KvDiskSlot> slot = acquireDiskSlot(false, chain.blocks);
     // Making room gives up the oldest point, which may be this one: it does
     // not fit then. Otherwise its chain stays whole, as a state needs it.
     if (!slot || !states_.ordinary(block))
       return PersistStatus::Refused;
+    if (modelBusy_ && modelBusy_())
+      ++kvTier_.kvPersistStartedWhileBusy;
     auto transfer = tier_->demote(chain.pages[index], slot, completionNotifier_);
     if (!transfer)
       return inFlight ? PersistStatus::Started : PersistStatus::Busy;
@@ -1101,10 +1121,10 @@ PersistStatus Cache::persist(uint64_t block) {
     copies_.push_back({id, std::move(transfer)});
     inFlight = true;
   }
-  const PersistStatus state = states_.persist(block);
-  if (state == PersistStatus::Durable || state == PersistStatus::Busy)
-    return inFlight ? PersistStatus::Started : state;
-  return state;
+  // The disk state is useful to the next process only with a complete chain.
+  if (inFlight)
+    return PersistStatus::Started;
+  return states_.persist(block);
 }
 
 void Cache::relabelStates() const { states_.relabel(); }
@@ -1146,9 +1166,18 @@ CacheSnapshot Cache::snapshot() const {
     tier.fileBytes = diskBudget_->fileBytes();
     tier.readBytes = diskBudget_->readBytes();
     tier.writtenBytes = diskBudget_->writtenBytes();
+    tier.lastHourWrittenBytes = diskBudget_->lastHourWrittenBytes();
+    tier.windowStartEpochSeconds = diskBudget_->windowStartEpochSeconds();
+    tier.windowRestored = diskBudget_->windowRestored();
+    tier.windowRestoredBytes = diskBudget_->windowRestoredBytes();
+    tier.windowPath = diskBudget_->windowPath();
   }
-  if (tier_)
+  if (tier_) {
     tier.diskBytes = uint64_t{tier.diskBlocks} * tier_->slotBytes();
+    tier.kvSlotBytes = tier_->slotBytes();
+  }
+  tier.stateSlotBytes = stateSlotBytes_;
+  tier.laneStateBytes = laneStateBytes_;
   return {pool_.snapshot(),
           states_.snapshot(),
           tier,

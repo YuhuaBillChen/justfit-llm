@@ -654,7 +654,9 @@ async fn post_inner(
             .insert("cache-control", "no-cache".parse().unwrap());
         return Ok(response);
     }
-    if has_tools {
+    // Inkling can think again after answering: the streamed order keeps each thinking message its own
+    // reasoning item (the collapsed message below would merge them).
+    if has_tools || s.front.open_generation() {
         let mut state=StreamState::new(s.front.response_model.clone(),prepared.public_id.clone(),prepared.created_at,store,previous.clone());state.text_format=text_format;state.parallel=parallel;state.namespaces=namespaces;
         let (chat_sender,mut chat_receiver)=mpsc::channel(16);
         let producer=async{let result=generate(&s,prepared,ticket,Some(&chat_sender),false,permit.clone()).await;drop(chat_sender);result};

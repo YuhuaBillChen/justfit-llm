@@ -18,7 +18,20 @@ impl Templates{
         if self.named{json!({"later_system":self.entries.iter().map(|(name,template)|(name.clone(),json!(template.later_system))).collect::<serde_json::Map<_,_>>()})}
         else{json!({"later_system":self.entries[""].later_system})}
     }
-    pub fn raw(source:String)->Self{Self{named:false,entries:BTreeMap::from([(String::new(),Template{source,later_system:"unsupported".into()})])}}
+    pub fn raw(source:String)->Self{let source=strip_generation(&source);Self{named:false,entries:BTreeMap::from([(String::new(),Template{source,later_system:"unsupported".into()})])}}
+}
+/// Removes the HF `{% generation %}` / `{% endgeneration %}` tags (assistant
+/// mask markers MiniJinja does not parse); they render their body unchanged.
+pub fn strip_generation(source:&str)->String{
+    let mut out=String::with_capacity(source.len());let mut rest=source;
+    while let Some(start)=rest.find("{%"){
+        let Some(end)=rest[start..].find("%}") else {break};
+        let tag=rest[start+2..start+end].trim_matches(|c:char|c=='-'||c.is_whitespace());
+        out.push_str(&rest[..start]);
+        if tag!="generation"&&tag!="endgeneration"{out.push_str(&rest[start..start+end+2]);}
+        rest=&rest[start+end+2..];
+    }
+    out.push_str(rest);out
 }
 pub fn accepts(template:&Template,messages:&Value)->Result<()>{
     if template.later_system=="unsupported"&&messages.as_array().is_some_and(|messages|messages.iter().skip(1).any(|message|message["role"]=="system")){return Err(bad("this model's chat template does not accept system messages after the first message"))}Ok(())

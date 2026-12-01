@@ -618,6 +618,8 @@ std::unique_ptr<StateRestore> QwenStateStorage::beginRestore(
 
 std::shared_ptr<const CompositeState> QwenStateStorage::adopt(const SlotRecord &record,
                                                               uint32_t tokens) {
+  if (adoptOverride)
+    return adoptOverride(record, tokens);
   if (!file_)
     throw std::logic_error("Qwen states are taken back only from a disk tier");
   const uint32_t window = std::min(tokens, ExecutionLimits::draftContextTokens);

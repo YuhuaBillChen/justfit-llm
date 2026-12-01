@@ -224,7 +224,7 @@ impl Inner {
         let parsed=(||{
             let frame=frame.map_err(|_|failed("native did not announce Ready"))?.filter(|f|f.kind==READY).ok_or_else(||failed("native did not announce Ready"))?;
             let lanes=u32_at(&frame.payload,0)?;let context=u32_at(&frame.payload,4)?;
-            if lanes==0||context==0||context>262144||frame.payload[8]>1{return Err(failed("invalid Ready"))}
+            if lanes==0||context==0||context>1_048_576||frame.payload[8]>1{return Err(failed("invalid Ready"))}
             let ready=Ready{lanes,context,vision:frame.payload[8]!=0};
             if expected.is_some_and(|v|v!=ready){return Err(failed("native context window, concurrency or vision changed; restart the JustFit server"))}
             Ok(ready)

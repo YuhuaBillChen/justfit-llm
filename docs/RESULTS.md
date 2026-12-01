@@ -2,6 +2,80 @@
 
 These are whole-system observations from the JustFit v2 research record, not an all-workload speed guarantee. The manuscript remains under author review. This page publishes the figure inputs and the scope needed to interpret them.
 
+## JustFit 2.8.0: Inkling 2 Mini
+
+These rows are the source of the Performance table in the README and the
+Measured table in the 2.8.0 release notes. Every number is measured; none is
+estimated.
+
+**Setup.** The 2.8.0 engine and Metal library as released, the release
+frontend and the shipped presets (the frontend and preset changes made during
+release testing do not touch the decode, prefill or scoring path). Inkling 2
+Mini IQ4_NL (`ggml-org/Inkling-2-Mini-GGUF`), DFlash2 draft, draft trees on,
+TQ4 KV, 22,015 MiB budget, macOS 27.2.1 (26B131). M4 Pro and M5 Pro have
+physical 24 GB; M6 has physical 32 GB with an 8 GB locked reservation, which
+approximates but does not reproduce a 24 GB Mac. Wired memory is machine-wide
+(on M6 it includes the 8 GB lock).
+
+| | M4 Pro 24 GB | M5 Pro 24 GB | M6 32 GB (8 GB locked) |
+|---|---|---|---|
+| Default context (auto), tokens | 491,505; full fill reached ~459K tokens, see below | 491,505; full fill completed, first token at 1,294 s | 491,505; full fill completed, first token at 1,840 s |
+| Peak footprint / wired, full-context fill | 20.93 / 22.37 GiB (up to the stop) | 21.28 / 22.41 GiB | 21.23 / 30.46 GiB |
+| Peak footprint / wired, 2 concurrent ~8K requests | 18.22 / 19.15 GiB | 18.20 / 18.97 GiB | 18.14 / 27.10 GiB |
+| Peak footprint / wired, 4 concurrent ~8K requests | 18.52 / 19.46 GiB | 18.50 / 19.27 GiB | 18.45 / 27.37 GiB |
+| TTFT, 1K / 16K prompt (SPEED-Bench median) | 2.54 / 40.31 s | 1.32 / 19.17 s | 1.73 / 26.63 s |
+| Decode, greedy ~8K prompt, 1 / 2 / 4 concurrent (tok/s, aggregate) | 59.38 / 69.47 / 77.97 | 68.18 / 86.93 / 105.81 | 47.92 / 58.89 / 74.64 |
+| Decode, T=1 sampled single request with tools and history | 40.03 | 47.1 | 31.92 |
+| Decode, structured output copying given text, T=1: JSON schema / strict tools / tool_choice required¹ | 91.5 / 80.0 / 80.1 | 109.3 / 95.9 / 96.4 | 71.8 / 69.0 / 68.8 |
+| SPEED-Bench 1K prefill tok/s, 2.8.0 vs 2.7.0² | 535.4 vs 138.5 (3.66×) | 1039.7 vs 478.8 (2.21×) | 783.7 vs 371.7 (2.05×) |
+| SPEED-Bench 1K decode tok/s, 2.8.0 vs 2.7.0² | 82.2 vs 54.7 (1.51×) | 100.8 vs 67.2 (1.63×) | 61.4 vs 42.3 (1.50×) |
+| SPEED-Bench 16K prefill tok/s, 2.8.0 vs 2.7.0² | 549.5 vs 191.6 (2.91×) | 1155.0 vs 505.2 (2.28×) | 828.6 vs 448.7 (1.83×) |
+| SPEED-Bench 16K decode tok/s, 2.8.0 vs 2.7.0² | 72.8 vs 49.1 (1.59×) | 84.9 vs 58.5 (1.51×) | 51.3 vs 39.0 (1.45×) |
+| Five task suites, paired (release DFlash2 vs DSpark fallback)³ | 59/60 vs 58/60, 0 wrong | 58/60 vs 59/60, 0 wrong | 59/60 vs 60/60, 0 wrong |
+| KL increase, release prefill path over the baseline path (95% upper; gate +0.01)⁴ | +0.00077 | +0.00073 | +0.00556 |
+| Vision (8K image beside a 22K-token prompt) | pass | pass | pass |
+
+¹ The output copies functions from a ~8K-token source file given in the
+prompt, so draft acceptance is high; these rates are above general
+constrained output.
+² SPEED-Bench (`throughput_1k` / `throughput_16k`), the same tasks and
+settings as the 16K section below, on each release's default model: Inkling 2
+Mini in 2.8.0, Qwen3.8-27B in 2.7.0. Medians; the ratio is the paired
+geometric mean. The two models and tokenizers differ, so this compares what
+each release serves by default, not one model's speed.
+³ The same five suites on the release draft (DFlash2) and the fallback
+(DSpark), same build. The gate passes when no suite has more wrong answers on
+the release arm and the release arm has at most one more length-capped item
+over all suites; a length-capped item is an answer still running at
+max_tokens, not a wrong answer.
+⁴ 20 frozen prefixes, 1,024 teacher-forced positions each, the same IQ4_NL
+weights in every arm. Reference: BF16 KV cache on the baseline path (512-row
+prefill chunks). Baseline: TQ4 KV on the baseline path. Release: TQ4 KV on the
+release path (1,024-row chunks and the release prefill kernels). Statistic:
+mean KL(reference‖release) − KL(reference‖baseline), per-prefix bootstrap
+(200,000 draws); the gate passes when the 95% upper bound is at most +0.01.
+
+**Long context on 24 GB.** M5 Pro (no display): the full 491,505-token prompt
+completed. M4 Pro MacBook (release configuration, empty cache directory,
+vision on, display asleep, Apple Intelligence off): the prompt filled 14,336
+of 15,360 KV pages (about 459K tokens) in 2,230 s before our safety stop at
+the kernel wire limit (24.52e9 B) minus 0.5 GiB ended it, so no 491,505-token
+request was completed on this machine. Wired memory grew by about 271 KB per
+page, so a complete fill extrapolates to about 24.07–24.2e9 B: below the
+kernel limit, above our safety line. With Apple Intelligence on, its
+background inference adds about 1.6 GB of wired memory for a few seconds at a
+time.
+
+**Cache eviction on 24 GB.** On the M4 Pro, with several ~40K-token prompts in
+turn, the engine's memory-pressure reclaim evicted cached prompt states (25
+evictions, 3 lost-state misses; none on M5 Pro or M6 with the same requests),
+so returning to a conversation re-reads its own part (time to first token up
+to tens of seconds). Outputs were unaffected and no request failed.
+
+**Scope.** Inkling 2 Mini and Qwen3.8-27B are different models; the 2.8.0
+rows are not compared with the Qwen3.8-27B rows below except through the
+SPEED-Bench lines above.
+
 ## Fixed-output 16K speed
 
 Eight code tasks are fixed in source order from the low-entropy block of [NVIDIA SPEED-Bench](https://huggingface.co/datasets/nvidia/SPEED-Bench), `throughput_16k/test`, before inspecting outputs. Each request generates 512 tokens with greedy sampling, medium thinking, EOS/custom stops disabled and zero prompt-cache hits. Actual inputs span 17,053–18,253 tokens. Values below are medians over the task cohort.

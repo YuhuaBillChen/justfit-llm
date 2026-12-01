@@ -516,11 +516,47 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     if (w.epilogue != LinearEpilogue::None) bindings.push_back(epilogueInput(b, w.epilogue));
     const GgufPrefillParams params{k, w.rows, n, s.columnOffset};
     const metal::DispatchSize groups{plan.storageRows() / GGUF_PREFILL_ROWS, s.outputSize / GGUF_TILE_COLUMNS, 1};
-    if (p.planeInputs())
+    if (p.planeInputs()) {
       graph.add(leadingInputsInstance(prefillKernel(s.name(), epilogue)), std::move(bindings),
                 GgufPrefillLeadingParams{params, p.planeInputs()}, groups, {GGUF_PREFILL_THREADS, 1, 1});
-    else
-      graph.add(prefillKernel(s.name(), epilogue), std::move(bindings), params, groups, {GGUF_PREFILL_THREADS, 1, 1});
+    } else {
+      static const int q80Mode = std::getenv("INKLING_PREFILL_Q80_MODE") ? std::atoi(std::getenv("INKLING_PREFILL_Q80_MODE")) : 0;
+      if (q80Mode > 0 && epilogue == 'a' && std::string_view(s.name()) == "q80") {
+        if (q80Mode == 1)
+          graph.add("gguf_prefill_q80_a_r16s8", std::move(bindings), params, groups, {256, 1, 1});
+        else if (q80Mode == 2)
+          graph.add("gguf_prefill_q80_a_r16s4", std::move(bindings), params,
+                    {plan.storageRows() / 64, s.outputSize / 64, 1}, {128, 1, 1});
+        else if (q80Mode == 3)
+          graph.add("gguf_prefill_q80_a_n32s4", std::move(bindings), params,
+                    {plan.storageRows() / 128, s.outputSize / 32, 1}, {128, 1, 1});
+        else if (q80Mode == 4 && plan.storageRows() % 256 == 0)
+          graph.add("gguf_prefill_q80_a_n32s8", std::move(bindings), params,
+                    {plan.storageRows() / 256, s.outputSize / 32, 1}, {256, 1, 1});
+        else if (q80Mode == 5)
+          graph.add("gguf_prefill_q80_a_r16s4n32", std::move(bindings), params,
+                    {plan.storageRows() / 64, s.outputSize / 32, 1}, {128, 1, 1});
+        else if (q80Mode == 6)
+          graph.add("gguf_prefill_q80_a_r16s8n32", std::move(bindings), params,
+                    {plan.storageRows() / 128, s.outputSize / 32, 1}, {256, 1, 1});
+        else if (q80Mode == 7)
+          graph.add("gguf_prefill_q80_a_n32s4_k32", std::move(bindings), params,
+                    {plan.storageRows() / 128, s.outputSize / 32, 1}, {128, 1, 1});
+        else if (q80Mode == 8)
+          graph.add("gguf_prefill_q80_a_n32s4_meta", std::move(bindings), params,
+                    {plan.storageRows() / 128, s.outputSize / 32, 1}, {128, 1, 1});
+        else if (q80Mode == 9)
+          graph.add("gguf_prefill_q80_a_n32s2_meta", std::move(bindings), params,
+                    {plan.storageRows() / 64, s.outputSize / 32, 1}, {64, 1, 1});
+        else if (q80Mode == 10 && k % 128 == 0)
+          graph.add("gguf_prefill_q80_a_n32s4_k128_meta", std::move(bindings), params,
+                    {plan.storageRows() / 128, s.outputSize / 32, 1}, {128, 1, 1});
+        else
+          graph.add(prefillKernel(s.name(), epilogue), std::move(bindings), params, groups, {GGUF_PREFILL_THREADS, 1, 1});
+      } else {
+        graph.add(prefillKernel(s.name(), epilogue), std::move(bindings), params, groups, {GGUF_PREFILL_THREADS, 1, 1});
+      }
+    }
   }
 }
 
@@ -598,6 +634,24 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const Qu
   requireBytes(weights.plane0, uint64_t{n} * k * sizeof(float), "float projection weight");
   requireBytes(input, uint64_t{rows} * k * 2, "float projection input");
   requireBytes(output, rowBytes(rows, outStride, uint64_t{outOffset} + n, elementBytes(type)), "float projection output");
+  static const int floatPf = std::getenv("INKLING_FLOAT_PREFILL") ? std::atoi(std::getenv("INKLING_FLOAT_PREFILL")) : 0;
+  if (!accelerator && floatPf > 0 && rows >= 64) {
+    const bool use64 = floatPf == 2 && n >= 64;
+    const std::string kernel = std::string(use64 ? "gguf_float_pf64_" : "gguf_float_pf32_") +
+                               (type == FloatOutput::Float32 ? "f32" : "bf16");
+    const uint32_t cn = use64 ? 64u : 32u;
+    const metal::DispatchSize grid{(n + cn - 1) / cn, (rows + 63) / 64, 1};
+    graph.add(kernel, {std::move(input), weights.plane0, std::move(output)},
+              GgufFloatParams{rows, k, n, outStride, outOffset}, grid, {128u, 1, 1});
+    return;
+  }
+  static const bool floatShortK = std::getenv("INKLING_FLOAT_SHORTK") && std::atoi(std::getenv("INKLING_FLOAT_SHORTK")) == 1;
+  if (!accelerator && floatShortK && k / 8 <= 16) {
+    graph.add(type == FloatOutput::Float32 ? "gguf_float_sk_f32" : "gguf_float_sk_bf16",
+              {std::move(input), weights.plane0, std::move(output)}, GgufFloatParams{rows, k, n, outStride, outOffset},
+              metal::DispatchSize{(n / 8 + 15) / 16, (rows + 31) / 32, 1}, {512u, 1, 1});
+    return;
+  }
   const std::string kernel = std::string(accelerator ? "gguf_float_na_" : "gguf_float_") +
                              (type == FloatOutput::Float32 ? "f32" : "bf16");
   const metal::DispatchSize grid = accelerator ? metal::DispatchSize{(n + 31) / 32, (rows + 63) / 64, 1}

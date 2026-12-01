@@ -40,7 +40,36 @@ impl serde_json::ser::Formatter for Spaced {
     fn begin_object_key<W:?Sized+std::io::Write>(&mut self,writer:&mut W,first:bool)->std::io::Result<()>{if first{Ok(())}else{writer.write_all(b", ")}}
     fn begin_object_value<W:?Sized+std::io::Write>(&mut self,writer:&mut W)->std::io::Result<()>{writer.write_all(b": ")}
 }
+struct Separated{item:String,key:String}
+impl serde_json::ser::Formatter for Separated {
+    fn begin_array_value<W:?Sized+std::io::Write>(&mut self,writer:&mut W,first:bool)->std::io::Result<()>{if first{Ok(())}else{writer.write_all(self.item.as_bytes())}}
+    fn begin_object_key<W:?Sized+std::io::Write>(&mut self,writer:&mut W,first:bool)->std::io::Result<()>{if first{Ok(())}else{writer.write_all(self.item.as_bytes())}}
+    fn begin_object_value<W:?Sized+std::io::Write>(&mut self,writer:&mut W)->std::io::Result<()>{writer.write_all(self.key.as_bytes())}
+}
+fn sorted(value:Json)->Json {
+    match value {
+        Json::Object(map)=>{let mut items=map.into_iter().collect::<Vec<_>>();items.sort_by(|a,b|a.0.cmp(&b.0));Json::Object(items.into_iter().map(|(k,v)|(k,sorted(v))).collect())},
+        Json::Array(items)=>Json::Array(items.into_iter().map(sorted).collect()),v=>v,
+    }
+}
+fn escaped(text:String)->Value {
+    Value::from_safe_string(text.replace('<',"\\u003c").replace('>',"\\u003e").replace('&',"\\u0026").replace('\'',"\\u0027"))
+}
+/// Python's json.dumps(sort_keys=..., separators=(item, key)), as Inkling 2's
+/// template uses for tool declarations and tool-call arguments (no indent).
+fn compact(value:&Value,indent:Option<Value>,kwargs:&Kwargs)->Result<Value,Error> {
+    let invalid=|text:&str|Error::new(ErrorKind::InvalidOperation,text.to_string());
+    let sort:bool=kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
+    let separators:Option<Vec<String>>=kwargs.get("separators")?;
+    if indent.is_some()||kwargs.get::<Option<Value>>("indent")?.is_some(){return Err(invalid("tojson indent with sort_keys or separators is not supported"));}
+    kwargs.assert_all_used()?;
+    let (item,key)=match separators.as_deref(){None=>(", ".into(),": ".into()),Some([item,key])=>(item.clone(),key.clone()),Some(_)=>return Err(invalid("tojson separators must be two strings"))};
+    let input=json_value(value)?;let input=if sort{sorted(input)}else{input};let mut bytes=Vec::new();
+    input.serialize(&mut serde_json::Serializer::with_formatter(&mut bytes,Separated{item,key})).map_err(|_|invalid("cannot serialize JSON"))?;
+    Ok(escaped(String::from_utf8(bytes).map_err(|_|invalid("invalid JSON encoding"))?))
+}
 pub fn tojson(value:&Value,indent:Option<Value>,kwargs:Kwargs)->Result<Value,Error> {
+    if kwargs.has("sort_keys")||kwargs.has("separators"){return compact(value,indent,&kwargs);}
     if !has_big(value){return minijinja::filters::tojson(value,indent,kwargs);}
     let indent=match indent{Some(v)=>Some(v),None=>kwargs.get("indent")?};kwargs.assert_all_used()?;
     let indent=match indent {None=>None,Some(v)=>match bool::try_from(v.clone()).ok(){Some(true)=>Some(2),Some(false)=>None,None=>Some(usize::try_from(v)?)} };
@@ -50,11 +79,19 @@ pub fn tojson(value:&Value,indent:Option<Value>,kwargs:Kwargs)->Result<Value,Err
         let spaces=vec![b' ';indent];let formatter=serde_json::ser::PrettyFormatter::with_indent(&spaces);input.serialize(&mut serde_json::Serializer::with_formatter(&mut bytes,formatter))
     }else{input.serialize(&mut serde_json::Serializer::with_formatter(&mut bytes,Spaced))}.map_err(|_|Error::new(ErrorKind::InvalidOperation,"cannot serialize JSON"))?;
     let text=String::from_utf8(bytes).map_err(|_|Error::new(ErrorKind::InvalidOperation,"invalid JSON encoding"))?;
-    Ok(Value::from_safe_string(text.replace('<',"\\u003c").replace('>',"\\u003e").replace('&',"\\u0026").replace('\'',"\\u0027")))
+    Ok(escaped(text))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn template_json_sort_keys_and_separators_match_python() {
+        let input=crate::strict_json(br#"{"name":"f","description":"","parameters":{"type":"object","properties":{"b":{"type":"string"},"a":{"type":"integer"}}},"big":18446744073709551617}"#).unwrap();
+        let mut env=minijinja::Environment::new();env.add_filter("tojson",tojson);
+        let text=env.render_str(r#"{{ v|tojson(sort_keys=true, separators=(",", ":")) }}|{{ v.name|tojson(sort_keys=true, separators=(",", ":")) }}|{{ v.parameters.properties|tojson(separators=(",", ":")) }}"#,minijinja::context!(v=>value(&input))).unwrap();
+        assert_eq!(text,r#"{"big":18446744073709551617,"description":"","name":"f","parameters":{"properties":{"a":{"type":"integer"},"b":{"type":"string"}},"type":"object"}}|"f"|{"b":{"type":"string"},"a":{"type":"integer"}}"#);
+        assert!(env.render_str(r#"{{ v|tojson(separators=(",",)) }}"#,minijinja::context!(v=>value(&input))).is_err());
+    }
     #[test]
     fn template_json_preserves_small_large_and_beyond_128_bit_numbers() {
         for number in ["1","18446744073709551617","100000000000000000000000000000000000000000000000001"] {

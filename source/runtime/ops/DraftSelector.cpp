@@ -19,8 +19,9 @@ constexpr uint32_t kEdgeThreads = 256;
 
 } // namespace
 
-DraftSelector::DraftSelector(uint32_t vocabulary) : vocabulary_(vocabulary) {
-  if (!vocabulary)
+DraftSelector::DraftSelector(uint32_t vocabulary, uint32_t validTokens, float softcap)
+    : vocabulary_(vocabulary), validTokens_(validTokens ? validTokens : vocabulary), softcap_(softcap) {
+  if (validTokens_ < JUSTFIT_DRAFT_CANDIDATES || validTokens_ > vocabulary_)
     throw std::invalid_argument("invalid draft selector vocabulary");
 }
 
@@ -46,7 +47,8 @@ void DraftSelector::add(metal::CommandGraph &graph,
   const uint32_t lanes = static_cast<uint32_t>(anchors.size());
   SelectorBatchParams params{};
   params.lanes = lanes;
-  params.vocabulary = vocabulary_;
+  params.vocabulary = validTokens_;
+  params.softcap = softcap_;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     params.anchor[lane] = anchors[lane];
     params.temperature[lane] = policies[lane].temperature;
@@ -58,7 +60,7 @@ void DraftSelector::add(metal::CommandGraph &graph,
   // with its proposal uniforms and writes their candidates' probabilities.
   const DraftSelectorWorkspace workspace = DraftSelector::workspace(lanes * kPositions);
   const uint64_t rows = uint64_t{lanes} * JUSTFIT_DRAFT_QUERY_ROWS;
-  const uint64_t codebook = uint64_t{vocabulary_} * JUSTFIT_DRAFT_SELECTOR_RANK * 2;
+  const uint64_t codebook = uint64_t{validTokens_} * JUSTFIT_DRAFT_SELECTOR_RANK * 2;
   requireBytes(buffers.logits, rows * vocabulary_ * sizeof(float), "draft logits");
   requireBytes(buffers.partialIds, workspace.partialIdsBytes, "draft selector partial id");
   requireBytes(buffers.partialValues, workspace.partialValuesBytes, "draft selector partial value");
@@ -77,7 +79,7 @@ void DraftSelector::add(metal::CommandGraph &graph,
   }
   graph.add("draft_select_top16_sharded",
             {buffers.logits, buffers.partialIds, buffers.partialValues},
-            vocabulary_, {uint64_t{lanes} * kPositions * kShards, 1, 1});
+            DraftTop16Params{vocabulary_, validTokens_}, {uint64_t{lanes} * kPositions * kShards, 1, 1});
   graph.add("draft_select_edges",
             {buffers.partialIds, buffers.partialValues, buffers.candidates,
              buffers.unary, buffers.selectorHidden, codebooks.predecessor,

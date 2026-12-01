@@ -17,7 +17,7 @@ inline void draft_conv_phase(device const bfloat *input,
                 "a stage prepares or finishes; its taps are a row and the "
                 "row before");
   constexpr uint ConvGroups = Hidden / JUSTFIT_DRAFT_CONVOLUTION_GROUP;
-  constexpr uint Dynamic = draft_dynamic_width(Hidden);
+  constexpr uint Dynamic = draft_dynamic_storage_width(Hidden);
   const uint element = group * 256 + thread_index;
   if (element >= Rows * Hidden)
     return;
@@ -455,7 +455,7 @@ inline void draft_conv_decode_batch_impl(
     device bfloat *output, constant DraftConvBatchParams &params, uint2 group,
     uint thread_index) {
   constexpr ulong Rows = JUSTFIT_DRAFT_QUERY_ROWS;
-  constexpr ulong Dynamic = draft_dynamic_width(Hidden);
+  constexpr ulong Dynamic = draft_dynamic_storage_width(Hidden);
   uint batch = group.y;
   draft_conv_phase<Hidden>(input + batch * Rows * Hidden,
                            dynamic + batch * Rows * Dynamic, base,
@@ -480,6 +480,7 @@ inline void draft_conv_decode_batch_impl(
   }
 DRAFT_CONV_ENTRY(draft_conv, 5120)
 DRAFT_CONV_ENTRY(draft_conv_h2048, 2048)
+DRAFT_CONV_ENTRY(draft_conv_h2304, 2304)
 #undef DRAFT_CONV_ENTRY
 
 kernel void draft_attention_qkv(

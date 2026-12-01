@@ -1,5 +1,7 @@
 // Modified for JustFit: product identity and integration.
 #include "ModelDescriptor.hpp"
+#include "inkling/InklingDFlash.hpp"
+#include "model/InklingVisionLoader.hpp"
 #include "AffineTarget.hpp"
 #include "GgufImage.hpp"
 #include "WeightStore.hpp"
@@ -471,6 +473,16 @@ void validateDraftConfig(NSDictionary *draft, const DFlashDraftLayout &layout,
                  captureLayers, "checkpoint", "draft config target_layer_ids");
 }
 
+void validateInklingDFlashConfig(NSDictionary *draft) {
+  validateDraftConfig(draft, inkling::kInklingDFlashLayout, inkling::kInklingDFlashMask,
+                      inkling::kInklingDFlashCaptureLayers);
+  NSDictionary *flash = requireObject(draft, @"dflash_config", "Inkling DFlash2");
+  requireNumbers(flash, "checkpoint", "Inkling DFlash2",
+                 {{"final_logit_softcapping", inkling::kInklingDFlashSoftcap}});
+  requireEqual(requireString(flash, @"selector_softcap_mode", "Inkling DFlash2"),
+               "after_correction", "checkpoint", "Inkling DFlash2");
+}
+
 // The vision tower's config, config.json's vision_config, which the
 // installer derives from a GGUF's mmproj too: the tower the layout describes,
 // over RGB patches of two frames, without deepstack layers.
@@ -497,12 +509,78 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
 // config's model type names, from the source formats its record names, with
 // each config checked: the target's, as those formats require, and the
 // draft's unless draft is nil.
+// An Inkling 2 GGUF model. The frontend's config carries the geometry the
+// engine plans with; InklingCore checks it against the GGUF itself.
+// The tower vision_config describes must be the one InklingVisionLoader binds.
+void requireInklingVisionConfig(NSDictionary *vision) {
+  if (![vision isKindOfClass:[NSDictionary class]]) throw std::invalid_argument("Inkling vision needs a vision_config");
+  if (requireString(vision, @"model_type", "Inkling vision model type") != "inkling2_vision")
+    throw std::invalid_argument("Inkling vision model type must be inkling2_vision");
+  const model::InklingVisionLayout l;
+  const auto equal = [&](NSString *key, double expected) {
+    if (requireNumber(vision[key], [key UTF8String]).doubleValue != expected)
+      throw std::invalid_argument(std::string("Inkling vision_config.") + [key UTF8String] + " differs from the supported tower");
+  };
+  equal(@"hidden_size", l.hiddenSize);
+  equal(@"num_hidden_layers", l.depth);
+  equal(@"num_attention_heads", l.heads);
+  equal(@"mlp_ratio", double(l.intermediateSize) / l.hiddenSize);
+  equal(@"native_patch_size", l.patchSize);
+  equal(@"adapter_merge_size", l.spatialMerge);
+  equal(@"posemb_grid_size", l.positionGridSide);
+  equal(@"projection_hidden_dim", l.projectionHiddenSize);
+  equal(@"text_hidden_size", l.outputHiddenSize);
+  equal(@"layer_norm_eps", 1e-5);
+  if ([vision[@"projector_bias"] boolValue]) throw std::invalid_argument("Inkling vision projector_bias must be false");
+}
+
+ModelDescriptor inklingDescriptor(std::string name, std::string_view targetFormat, std::string_view visionFormat,
+                                  NSDictionary *config, NSDictionary *text) {
+  if (targetFormat != "gguf") throw std::invalid_argument("Inkling models load from GGUF only");
+  auto number = [&](NSString *key, const char *label) {
+    return static_cast<uint32_t>(requireNumber(text[key], label).unsignedLongLongValue);
+  };
+  ModelDescriptor result;
+  result.name = std::move(name);
+  result.inkling = true;
+  result.targetSource = TargetSource::Gguf;
+  if (visionFormat == "none") {
+    result.visionSource = VisionSource::None;
+  } else if (visionFormat == "safetensors") {
+    requireInklingVisionConfig(config[@"vision_config"]);
+    result.visionSource = VisionSource::Mlx;
+  } else {
+    throw std::invalid_argument("unsupported Inkling vision format: " + std::string(visionFormat));
+  }
+  const uint32_t visits = number(@"inkling_kv_layers", "Inkling full-attention visits");
+  const uint32_t kvHeads = number(@"num_key_value_heads", "Inkling KV heads");
+  const uint32_t headDim = number(@"head_dim", "Inkling head dimension");
+  const uint32_t width = number(@"hidden_size", "Inkling hidden size");
+  // The model reads up to 1M positions; the engine's page tables stop at
+  // kv::kMaximumLogicalTokens.
+  result.capabilities = {number(@"vocab_size", "Inkling vocabulary"),
+                         std::min<uint32_t>(number(@"max_position_embeddings", "Inkling context"),
+                                            static_cast<uint32_t>(kv::kMaximumLogicalTokens))};
+  result.targetKvLayout = {visits, kvHeads, headDim, kv::Format::BFloat16};
+  // Placeholder state geometry sized like the core's lanes: per visit the
+  // four convolution histories (3 rows of 2 KV widths and 2 hidden widths,
+  // f32 counted as two bf16), and a minimal draft ring the engine requires.
+  result.stateLayout.target = {visits, 3, 2 * (2 * kvHeads * headDim + 2 * width), 1, 1, 1};
+  result.stateLayout.draft = {1, 1, 1};
+  return result;
+}
+
 ModelDescriptor describeSourceModel(std::string name, std::string_view targetFormat,
                                     std::string_view visionFormat, NSDictionary *config,
                                     NSDictionary *draft) {
   NSDictionary *text = config[@"text_config"];
   if (![text isKindOfClass:[NSDictionary class]]) throw unsupportedModel("its config has no text_config");
   const auto type = requireString(text, @"model_type", "text model type");
+  if (type == "inkling2_loop") {
+    if (draft)
+      validateInklingDFlashConfig(draft);
+    return inklingDescriptor(std::move(name), targetFormat, visionFormat, config, text);
+  }
   const bool moe = type == "qwen3_5_moe_text";
   if (!moe && type != "qwen3_5_text") throw unsupportedModel("text model type " + type);
   TargetSource targetSource;
@@ -572,8 +650,27 @@ ModelDescriptor inspectSourceModel(const std::filesystem::path &root) {
   const std::string targetFormat = requireString(record, @"target_format", "target format");
   const std::string visionFormat = requireString(record, @"vision_format", "vision format");
   NSDictionary *config = readObject(root / "config.json", "upstream model config");
-  NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
+  NSDictionary *textConfig = [config[@"text_config"] isKindOfClass:[NSDictionary class]] ? config[@"text_config"] : nil;
+  const bool inkling = textConfig && [textConfig[@"model_type"] isEqual:@"inkling2_loop"];
+  NSDictionary *draft = inkling ? nil : readObject(root / "draft" / "config.json", "draft config");
   ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
+  if (inkling) {
+    const auto directory = root / "draft";
+    const bool dspark = std::filesystem::exists(directory / "mtp.safetensors");
+    const bool dflash = std::filesystem::exists(directory / "model.safetensors");
+    if (dspark && dflash)
+      throw std::invalid_argument("choose one Inkling drafter");
+    if (dspark) {
+      // DSpark keeps its full-context layer in the engine's pages.
+      result.targetKvLayout.attentionLayers += 1;
+    } else if (dflash) {
+      std::string draftIdentity;
+      NSDictionary *metadata = readObject(directory / "config.json", "Inkling DFlash2", &draftIdentity);
+      validateInklingDFlashConfig(metadata);
+      // Separate checkpoint-derived images and snapshots from the DSpark model.
+      sourceIdentity = weightDigest(sourceIdentity + "-dflash2-" + draftIdentity);
+    }
+  }
   result.sourceIdentity = std::move(sourceIdentity);
   if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
   return result;
@@ -605,6 +702,11 @@ ModelDescriptor makeModelDescriptor(std::string name, TargetLayout target,
 }
 
 bool ModelDescriptor::valid() const noexcept {
+  if (inkling)
+    return !name.empty() && targetSource == TargetSource::Gguf &&
+           (visionSource == VisionSource::None || visionSource == VisionSource::Mlx) &&
+           capabilities.vocabularySize && capabilities.maximumContextTokens && targetKvLayout.valid() &&
+           stateLayout.valid();
   if (name.empty() || targetSource == TargetSource{} || visionSource == VisionSource{} ||
       !capabilities.vocabularySize ||
       !capabilities.maximumContextTokens ||
@@ -662,7 +764,7 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
     // Unnamed: the record names an installation, which this precedes.
     const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
-    if (descriptor.targetSource == TargetSource::Gguf) {
+    if (descriptor.targetSource == TargetSource::Gguf && !descriptor.inkling) {
       if (!ggufMetadata) throw std::invalid_argument("a GGUF target is checked with its metadata");
       const GgufMetadata metadata = readGgufMetadata(*ggufMetadata);
       std::visit([&](const auto &layout) { gguf::requireMetadata(metadata, layout); }, descriptor.target);

@@ -130,8 +130,13 @@ impl Service {
         if (schema.is_some()||policy.as_ref().is_some_and(|p|!p.schemas.is_empty())) && body.get("stop").is_some_and(|value| value.as_str().is_some_and(|s|!s.is_empty()) || value.as_array().is_some_and(|items|!items.is_empty())) {
                 return Err(bad("stop cannot be combined with tools or structured output"));
         }
-        let input=if schema.is_some() || body["response_format"]==json!({"type":"text"}) {
-            let mut input=body.clone();input.as_object_mut().unwrap().remove("response_format");std::borrow::Cow::Owned(input)
+        // Constrained output keeps an explicit thinking_budget 0 as "no budget" (no answer prefill).
+        let zero_budget=(schema.is_some()||tool_constrained)&&body.get("thinking_budget").is_some_and(|v|v.as_u64()==Some(0));
+        let input=if schema.is_some() || body["response_format"]==json!({"type":"text"}) || zero_budget {
+            let mut input=body.clone();let fields=input.as_object_mut().unwrap();
+            if schema.is_some() || body["response_format"]==json!({"type":"text"}) {fields.remove("response_format");}
+            if zero_budget {fields.remove("thinking_budget");}
+            std::borrow::Cow::Owned(input)
         } else {std::borrow::Cow::Borrowed(body)};
         // Keep one public document cache/render queue across generation and
         // token-only requests, before forwarding prepared images to the driver.
@@ -625,6 +630,15 @@ async fn generate(
     );
     let mut splitter = Splitter::new(p.thinking);
     splitter.set_tools(p.tools.is_some());
+    // Inkling 2 writes <|content_thinking|> ... <|end_message|><|message_model|><|content_text|>;
+    // the decoder drops those special tokens, so <|content_text|> closes reasoning here.
+    let content_text = s.front.open_generation().then(|| s.front.tokenizer.token_to_id("<|content_text|>")).flatten();
+    if content_text.is_some() { splitter.keep_separator(); }
+    let reasoning_end = content_text.or_else(|| s.front.tokenizer.token_to_id("</think>"));
+    let mut inkling = content_text.and_then(|_| crate::generation::InklingFrames::new(&s.front.tokenizer));
+    // A thinking message Inkling opens after its answer (after an explicit thinking_budget 0
+    // prefill, or after it answered once) is reasoning again, never visible content.
+    let content_thinking = content_text.and_then(|_| s.front.tokenizer.token_to_id("<|content_thinking|>"));
     let mut projector=p.tools.as_ref().map(|policy|crate::tool_output::Projector::new(policy,p.public_id.clone(),p.response_schema.is_some())).transpose()?;
     let mut stream = s.front.tokenizer.decode_stream(true);
     let eos = s.front.tokenizer.token_to_id("<|im_end|>");
@@ -730,9 +744,37 @@ async fn generate(
                     if stopped{continue;}
                     consumed+=1;
                     if let Some(ids) = &mut output_ids { ids.push(token); }
-                    if !reasoning_closed {
-                        if Some(token) == s.front.tokenizer.token_to_id("</think>") {
+                    let mut invoked = None;
+                    match inkling.as_mut().map(|frames| frames.token(token)) {
+                        Some(crate::generation::InklingFrame::Invoke) => {
+                            // A tool call can follow reasoning without <|content_text|>.
+                            if splitter.reasoning_open() { pending.push_str("</think>"); }
                             reasoning_closed = true;
+                        }
+                        Some(crate::generation::InklingFrame::Call(name, body)) => {
+                            match crate::generation::inkling_call(&name, &body).filter(|_| projector.is_some()) {
+                                Some(call) => invoked = Some(call),
+                                None => { pending.push_str(&name); pending.push_str(&body); }
+                            }
+                        }
+                        _ => {}
+                    }
+                    // Explicit thinking_budget 0 (the answer is prefilled): a <|content_text|> in the output is a
+                    // second answer; the turn ends there. Thinking before it stays reasoning and a tool call
+                    // after the answer still runs.
+                    if p.answer_only && content_text == Some(token) {
+                        stopped = true;
+                        ticket.cancel();
+                        continue;
+                    }
+                    if reasoning_closed && Some(token) == content_thinking {
+                        reasoning_closed = false;
+                        pending.push(crate::generation::REOPEN_REASONING);
+                    }
+                    if !reasoning_closed {
+                        if Some(token) == reasoning_end {
+                            reasoning_closed = true;
+                            if content_text.is_some() { pending.push_str("</think>"); }
                         } else {
                             reasoning_tokens += 1;
                         }
@@ -747,7 +789,10 @@ async fn generate(
                             "engine_error".into(),
                         )
                     })? {
-                        pending.push_str(&text);
+                        match inkling.as_mut() {
+                            Some(frames) => { if let Some(text) = frames.text(&text) { pending.push_str(text); } }
+                            None => pending.push_str(&text),
+                        }
                     }
                     // Match Python's decoded-token event boundaries even when
                     // speculative decoding delivers several tokens in one frame.
@@ -797,6 +842,11 @@ async fn generate(
                         )
                         .await?;
                     }
+                    if let (Some((name, arguments)), Some(projector)) = (invoked, &mut projector) {
+                        for (_, value) in projector.invoke(&name, &arguments) {
+                            emit(sender, chunk(&id, created, &s.front.response_model, p.raw, json!({"tool_calls":[value]}), Value::Null)).await?;
+                        }
+                    }
                 }
                 if sender.is_some() && p.prompt_token_ids.is_some() {
                     if let Some(ids) = output_ids.as_ref().filter(|ids| ids.len() > frame_start) {
@@ -830,6 +880,7 @@ async fn generate(
                 // that contained a client stop string. Python reports only
                 // the tokens its detokenizer consumed through that stop.
                 let generated=if stopped{consumed as u32}else{generated};
+                if let Some(frames) = &mut inkling { pending.push_str(&frames.finish()); }
                 let mut tails = splitter.put(&pending);
                 tails.extend(splitter.finish());
                 for (key, text) in tails {
@@ -1080,7 +1131,7 @@ mod deadline_tests {
             frame: justfit_native_client_prototype::text_request(1, &[1], 1, 0, 0).unwrap(),
             thinking: false, stop: vec![], raw: true, budget: 1, timeout,
             public_id: String::new(), created_at: 0, vision_owner: None,
-            constraint: None, tools: None, response_schema: None, internal_start: false,
+            constraint: None, tools: None, response_schema: None, internal_start: false, answer_only: false,
             prompt_token_ids: None, rendered_prompt: None,
         }
     }

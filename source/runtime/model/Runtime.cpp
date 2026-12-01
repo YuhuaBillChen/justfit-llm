@@ -1,4 +1,5 @@
 // Modified for JustFit: product identity and integration.
+#include "model/InklingRuntime.hpp"
 #include "model/VisionRows.hpp"
 #include "model/LookupController.hpp"
 #include "model/PromptLookup.hpp"
@@ -4007,6 +4008,8 @@ void withPrefillArena(
 ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
                                      const ops::ExecutionPlans &operators,
                                      kv::Format format) {
+  if (model.inkling)
+    return plannedInklingMemory(model, format);
   requireCompatibleModel(model);
   const RuntimeGeometry geometry = RuntimeGeometry::from(model, format);
   uint64_t decodeBytes = plannedDecodeBytes(geometry, operators);
@@ -4018,6 +4021,8 @@ ModelMemoryPlan plannedRuntimeMemory(const LoadedModel &model,
 }
 
 std::unique_ptr<RuntimeModel> createRuntime(RuntimeContext context) {
+  if (context.model.inkling)
+    return createInklingRuntime(std::move(context));
   return std::make_unique<Runtime>(std::move(context));
 }
 

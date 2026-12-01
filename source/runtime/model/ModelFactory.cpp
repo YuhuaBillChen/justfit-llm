@@ -6,6 +6,8 @@
 #include "model/QwenTargetLoader.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/VisionLoader.hpp"
+#include "model/InklingVisionLoader.hpp"
+#include "model/WeightLayout.hpp"
 
 #include <functional>
 #include <limits>
@@ -14,9 +16,16 @@
 #include <type_traits>
 #include <vector>
 
+#include "inkling/InklingCore.hpp"
+
 namespace justfit::model {
 
 void requireCompatibleModel(const LoadedModel &model) {
+  if (model.descriptor.inkling) {
+    if (!model.descriptor.valid() || !model.inkling)
+      throw std::invalid_argument("Inkling model is not loaded");
+    return;
+  }
   if (!model.descriptor.valid() ||
       model.descriptor.draft != model.draft.layout ||
       !std::visit(
@@ -74,6 +83,32 @@ LoadedModel loadModel(metal::MetalBackend &backend,
   if (!result.descriptor.valid())
     throw std::invalid_argument("model descriptor is invalid");
   result.images = std::make_shared<WeightImages>(backend, result.descriptor.sourceIdentity);
+  if (result.descriptor.inkling) {
+    const auto files = findTargetGgufs(root / "target");
+    if (files.size() != 1)
+      throw std::invalid_argument("an Inkling model needs one target GGUF file");
+    const std::filesystem::path draft = root / "draft";
+    result.inkling = std::make_shared<inkling::InklingCore>(
+        backend, files.front().string(), inkling::inklingPrefillRows(),
+        std::filesystem::exists(draft / "mtp.safetensors") || std::filesystem::exists(draft / "model.safetensors")
+            ? draft : std::filesystem::path{},
+        result.images.get());
+    if (result.descriptor.hasVision()) {
+      const InklingVisionLoader loader(root / "vision");
+      const uint64_t baseline = backend.memoryStats().allocatedBytes;
+      WeightFile file = result.images->load(loader.image());
+      for (const auto &section : loader.plan().sections)
+        result.inklingVision.push_back(
+            file.section(uint64_t(section.rows) * section.columns * kBFloat16Bytes, section.mlx));
+      file.finish();
+      result.vision.files.push_back(file.record());
+      result.vision.actualAllocatedBytes = metal::allocationDelta(baseline, backend.memoryStats().allocatedBytes);
+      result.vision.tensors.layout.outputHiddenSize = loader.layout().outputHiddenSize;
+    }
+    result.manifestFingerprintSha256 = result.descriptor.sourceIdentity;
+    requireCompatibleModel(result);
+    return result;
+  }
   WeightImages &images = *result.images;
   // Every source's metadata is checked before the first image is written:
   // the vision tower's and the draft's here, the target's by its loader.
@@ -120,6 +155,19 @@ LoadedModel loadModel(metal::MetalBackend &backend,
 
 uint64_t modelWeightBytes(const std::filesystem::path &root, const ModelDescriptor &descriptor) {
   uint64_t bytes = 0;
+  if (descriptor.inkling) {
+    // Repacked planes take the GGUF's bytes; rows pad to 256 and the linear
+    // workspaces add a little (InklingCore::loadWeights).
+    for (const auto &file : findTargetGgufs(root / "target"))
+      bytes += std::filesystem::file_size(file);
+    if (std::filesystem::exists(root / "draft" / "mtp.safetensors"))
+      bytes += 700ull << 20; // Q8_0 projections, the Markov embedding and the folded head
+    if (std::filesystem::exists(root / "draft" / "model.safetensors"))
+      bytes += imageBytes(draftCheckpointImages(inkling::kInklingDFlashLayout));
+    if (descriptor.hasVision())
+      bytes += inklingVisionImageBytes({});
+    return bytes + (64ull << 20);
+  }
   if (descriptor.targetSource == TargetSource::Gguf) {
     OpenGguf source(findTargetGgufs(root / "target"));
     const GgufFile &file = source.file();

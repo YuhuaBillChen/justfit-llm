@@ -53,7 +53,7 @@ $(LIB): $(PRODUCTION_AIRS)
 ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libjustfit.a
 ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
-	-framework IOSurface
+	-framework IOSurface -framework Accelerate
 ENGINE_DEPFLAGS := -MMD -MP
 # Configuration belongs to each successful output, not to a shared timestamp:
 # macOS make can treat a new stamp and an old binary in the same second as equal.
@@ -113,6 +113,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/RowCopy.cpp \
 	runtime/ops/Sampling.cpp \
 	runtime/ops/Vision.cpp \
+	runtime/ops/InklingVision.cpp \
 	runtime/metal/DeviceCapabilities.cpp \
 	runtime/engine/MemoryPlan.cpp \
 	runtime/engine/AneFfnStartup.cpp \
@@ -149,6 +150,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/QwenVision.cpp \
 	runtime/model/VisionPreparation.cpp \
 	runtime/model/VisionLoader.cpp \
+	runtime/model/InklingVisionLoader.cpp \
 	runtime/model/QwenTarget.cpp \
 	runtime/model/QwenTargetLoader.cpp \
 	runtime/model/DFlashDraft.cpp \
@@ -156,7 +158,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/SlotFile.cpp \
 	runtime/model/QwenState.cpp \
 	runtime/model/Runtime.cpp \
-	runtime/model/RuntimeArenas.cpp
+	runtime/model/RuntimeArenas.cpp \
+	runtime/model/InklingRuntime.cpp
 ENGINE_MM_SOURCES := \
 	runtime/ane/Handoff.mm \
 	runtime/ane/Program.mm \
@@ -243,3 +246,37 @@ STALE_CONFIG_TARGETS := $(shell $(JUSTFIT_BUILD_HELPER) $(BUILD_CONFIG_TOOL) sta
 ifneq ($(strip $(STALE_CONFIG_TARGETS)),)
 $(STALE_CONFIG_TARGETS): force-build-config
 endif
+
+# Inkling 2 correctness probe (development only, not part of the product).
+INKLING_PROBE := $(BUILD)/inkling-probe
+$(ENGINE_BUILD)/inkling/InklingProbe.o: runtime/inkling/InklingProbe.mm runtime/inkling/InklingCore.hpp runtime/metal/abi/Inkling.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) -c $< -o $@
+$(INKLING_PROBE): $(ENGINE_BUILD)/inkling/InklingProbe.o $(ENGINE_LIBRARY)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $^ $(ENGINE_LINKFLAGS) -o $@
+INKLING_VISION_CHECK := $(BUILD)/inkling-vision-check
+$(ENGINE_BUILD)/tools/InklingVisionCheck.o: runtime/tools/InklingVisionCheck.mm runtime/model/InklingVisionLoader.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) -c $< -o $@
+$(INKLING_VISION_CHECK): $(ENGINE_BUILD)/tools/InklingVisionCheck.o $(ENGINE_LIBRARY)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $^ $(ENGINE_LINKFLAGS) -o $@
+INKLING_FRAME_CHECK := $(BUILD)/inkling-frame-check
+$(ENGINE_BUILD)/tools/InklingFrameCheck.o: runtime/tools/InklingFrameCheck.mm runtime/model/Model.hpp runtime/engine/Protocol.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) -c $< -o $@
+$(INKLING_FRAME_CHECK): $(ENGINE_BUILD)/tools/InklingFrameCheck.o $(ENGINE_LIBRARY)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $^ $(ENGINE_LINKFLAGS) -o $@
+INKLING_VISION_PROBE := $(BUILD)/inkling-vision-probe
+$(ENGINE_BUILD)/tools/InklingVisionProbe.o: runtime/tools/InklingVisionProbe.mm runtime/ops/InklingVision.hpp runtime/model/InklingVisionLoader.hpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) -c $< -o $@
+$(INKLING_VISION_PROBE): $(ENGINE_BUILD)/tools/InklingVisionProbe.o $(ENGINE_LIBRARY)
+	$(CXX) $(ENGINE_OBJCXXFLAGS) $^ $(ENGINE_LINKFLAGS) -o $@
+.PHONY: inkling-vision-probe
+inkling-vision-probe: $(INKLING_VISION_PROBE)
+.PHONY: inkling-frame-check
+inkling-frame-check: $(INKLING_FRAME_CHECK)
+.PHONY: inkling-vision-check
+inkling-vision-check: $(INKLING_VISION_CHECK)
+.PHONY: inkling-probe
+inkling-probe: $(INKLING_PROBE) $(LIB)

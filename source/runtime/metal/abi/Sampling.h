@@ -144,10 +144,17 @@ struct SelectorBatchParams {
   uint32_t lanes;
   uint32_t sampling_mask;
   uint32_t vocabulary;
+  float softcap;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 44,
-              "Draft selector parameters are 44 bytes on both sides");
+struct DraftTop16Params {
+  uint32_t stride;
+  uint32_t valid_tokens;
+};
+static_assert(sizeof(DraftTop16Params) == 8, "Draft top-16 parameters are eight bytes");
+
+static_assert(sizeof(SelectorBatchParams) == 48,
+              "Draft selector parameters are 48 bytes on both sides");
 
 struct AcceptBatchParams {
   uint32_t remaining[JUSTFIT_MAXIMUM_BATCH_WIDTH];

@@ -46,7 +46,7 @@ struct DraftCodebooks final {
 // for a sampling lane, drawing at its temperature.
 class DraftSelector final {
 public:
-  explicit DraftSelector(uint32_t vocabulary);
+  explicit DraftSelector(uint32_t vocabulary, uint32_t validTokens = 0, float softcap = 0);
 
   // Exact scratch/output bytes for that many proposal positions.
   [[nodiscard]] static DraftSelectorWorkspace workspace(uint32_t positions);
@@ -57,6 +57,8 @@ public:
 
 private:
   uint32_t vocabulary_ = 0;
+  uint32_t validTokens_ = 0;
+  float softcap_ = 0;
 };
 
 } // namespace justfit::ops

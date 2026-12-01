@@ -266,6 +266,18 @@ bool StateCache::ordinary(uint64_t kvBlock) const noexcept {
   return found != entries_.end() && !found->second.invalid && !found->second.checkpoint;
 }
 
+bool StateCache::deferred(uint64_t kvBlock) const noexcept {
+  const auto found = entries_.find(kvBlock);
+  return found != entries_.end() && !found->second.invalid && !found->second.disk && found->second.ram &&
+         found->second.ram->offloadDeferred();
+}
+
+bool StateCache::writable(uint64_t kvBlock) const noexcept {
+  const auto found = entries_.find(kvBlock);
+  return found != entries_.end() && !found->second.invalid &&
+         (found->second.disk || (found->second.ram && found->second.ram->canOffload()));
+}
+
 uint64_t StateCache::bytes(uint64_t kvBlock) const noexcept {
   const auto found = entries_.find(kvBlock);
   if (found == entries_.end())
@@ -288,6 +300,8 @@ PersistStatus StateCache::persist(uint64_t kvBlock) {
     return writing(kvBlock) ? PersistStatus::Started : PersistStatus::Durable;
   if (pending_)
     return PersistStatus::Busy;
+  if (entry.ram->offloadDeferred())
+    return PersistStatus::Deferred;
   if (!entry.ram->canOffload())
     return PersistStatus::Refused;
   std::shared_ptr<const CompositeState> source = entry.ram;

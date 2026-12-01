@@ -1,4 +1,5 @@
 // Modified for JustFit: product identity and integration.
+#include "ops/InklingVision.hpp"
 #include "metal/abi/TreeVerify.h"
 #include "engine/Bootstrap.hpp"
 #include "StderrLine.hpp"
@@ -311,9 +312,14 @@ std::unique_ptr<RuntimeBootstrap> RuntimeBootstrap::start(
       config.resources.model.capabilities.vocabularySize;
   // Images are admitted up to the server's pixel cap; a model without vision
   // admits none.
+  config.nativeLoop.engine.inklingImages = config.resources.model.inkling && config.resources.model.hasVision();
+  config.nativeLoop.engine.inklingImageEncoder = config.nativeLoop.engine.inklingImages && ops::inklingImageEncoderEnabled();
+  if (config.nativeLoop.engine.inklingImageEncoder)
+    logLine("INKLING_IMAGE_ENCODER=1: Inkling image requests are encoded on the GPU (ops::InklingVision)");
   config.nativeLoop.engine.maxImagePatches =
-      config.resources.model.hasVision() ? config.resources.maximumImagePatches
-                                         : 0;
+      !config.resources.model.hasVision() ? 0
+      : config.resources.model.inkling   ? ops::kMaximumInklingImagePatches
+                                         : config.resources.maximumImagePatches;
 
   std::unique_ptr<model::RuntimeModel> modelRuntime;
   try {

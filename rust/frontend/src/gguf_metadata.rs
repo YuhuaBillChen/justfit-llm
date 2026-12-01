@@ -183,8 +183,58 @@ impl Metadata {
         }
         json!({"unsigned":unsigned,"float":float,"string":string})
     }
+    /// A positive scalar, or the first element of a per-layer array.
+    fn positive_or_first(&self, key: &str) -> Result<u64> {
+        self.values
+            .get(key)
+            .and_then(|v| v.as_u64().or_else(|| v.as_array()?.first()?.as_u64()))
+            .filter(|v| *v > 0)
+            .ok_or_else(|| format!("missing or invalid positive GGUF metadata: {key}").into())
+    }
+    fn inkling_config(&self) -> Result<Value> {
+        let a = "inkling2_loop";
+        let layers = self.positive(&format!("{a}.block_count"))?;
+        let start = self.positive(&format!("{a}.loop.start"))?;
+        let end = self.positive(&format!("{a}.loop.end"))?;
+        let passes = self.positive(&format!("{a}.loop.count"))?;
+        if start >= end || end > layers || passes < 2 {
+            return Err("invalid Inkling loop core".into());
+        }
+        let tokens = self
+            .values
+            .get("tokenizer.ggml.tokens")
+            .and_then(Value::as_array)
+            .ok_or("GGUF tokenizer tokens missing")?;
+        let pattern = self
+            .values
+            .get(&format!("{a}.attention.sliding_window_pattern"))
+            .and_then(Value::as_array)
+            .filter(|p| p.len() as u64 == layers)
+            .ok_or("invalid Inkling sliding_window_pattern")?;
+        // full-attention visits: the engine pages their KV; sliding-window
+        // visits keep a per-lane ring (InklingCore)
+        let global = |l: u64| !pattern[l as usize].as_bool().unwrap_or(true);
+        let kv_layers = (0..layers).filter(|l| global(*l)).count() as u64
+            + (passes - 1) * (start..end).filter(|l| global(*l)).count() as u64;
+        let text = json!({
+            "model_type": a,
+            "hidden_size": self.positive(&format!("{a}.embedding_length"))?,
+            "max_position_embeddings": self.positive(&format!("{a}.context_length"))?,
+            "num_attention_heads": self.positive_or_first(&format!("{a}.attention.head_count"))?,
+            "num_key_value_heads": self.positive_or_first(&format!("{a}.attention.head_count_kv"))?,
+            "head_dim": self.positive(&format!("{a}.attention.key_length"))?,
+            "num_hidden_layers": layers,
+            "inkling_visits": layers + (passes - 1) * (end - start),
+            "inkling_kv_layers": kv_layers,
+            "vocab_size": tokens.len(),
+        });
+        Ok(json!({"model_type": a, "text_config": text}))
+    }
     pub fn model_config(&self) -> Result<Value> {
         let arch = self.string("general.architecture")?;
+        if arch == "inkling2_loop" {
+            return self.inkling_config();
+        }
         let model_type = match arch {
             "qwen35" => "qwen3_5_text",
             "qwen35moe" => "qwen3_5_moe_text",
@@ -364,10 +414,11 @@ impl Metadata {
         Ok(Value::Object(config))
     }
     pub fn tokenizer_files(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        let inkling = self.string("tokenizer.ggml.pre")? == "inkling2";
         if self.string("tokenizer.ggml.model")? != "gpt2"
-            || self.string("tokenizer.ggml.pre")? != "qwen35"
+            || (self.string("tokenizer.ggml.pre")? != "qwen35" && !inkling)
         {
-            return Err("unsupported GGUF tokenizer profile; expected gpt2/qwen35".into());
+            return Err("unsupported GGUF tokenizer profile; expected gpt2/qwen35 or gpt2/inkling2".into());
         }
         let tokens = self
             .values
@@ -440,14 +491,23 @@ impl Metadata {
             "tokenizer.ggml.add_bos_token",
             "tokenizer.ggml.add_eos_token",
         ] {
-            if self.values.get(key).is_some_and(|v| v != &json!(false)) {
+            // llama.cpp gives inkling2 no BOS whatever the flag says
+            if !inkling && self.values.get(key).is_some_and(|v| v != &json!(false)) {
                 return Err(
                     format!("GGUF automatic BOS/EOS insertion is unsupported: {key}").into(),
                 );
             }
         }
-        let pattern = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-        let tokenizer = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":added,"normalizer":{"type":"NFC"},"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":pattern},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":false,"vocab":vocab,"merges":pairs}});
+        let pattern = if inkling {
+            // llama.cpp LLAMA_VOCAB_PRE_TYPE_GPT4O, the original tokenizer.json regex
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        } else {
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        };
+        let normalizer = if inkling { Value::Null } else { json!({"type":"NFC"}) };
+        // Inkling's own tokenizer.json sets ignore_merges (a whole-word vocabulary hit wins over
+        // BPE merges); Qwen's does not.
+        let tokenizer = json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":added,"normalizer":normalizer,"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":pattern},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]},"post_processor":{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},"model":{"type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":null,"end_of_word_suffix":null,"fuse_unk":false,"byte_fallback":false,"ignore_merges":inkling,"vocab":vocab,"merges":pairs}});
         let parsed = tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&tokenizer)?)
             .map_err(|e| format!("invalid GGUF BPE vocabulary or merges: {e}"))?;
         let special = |name: &str, optional: bool| -> Result<Value> {
@@ -470,7 +530,7 @@ impl Metadata {
         if template.trim().is_empty() {
             return Err("GGUF chat template is empty".into());
         }
-        let config = json!({"tokenizer_class":"TokenizersBackend","model_max_length":self.positive(&format!("{}.context_length",self.string("general.architecture")?))?,"clean_up_tokenization_spaces":false,"bos_token":special("bos",true)?,"eos_token":special("eos",false)?,"pad_token":special("padding",true)?,"added_tokens_decoder":decoder});
+        let config = json!({"tokenizer_class":"TokenizersBackend","model_max_length":self.positive(&format!("{}.context_length",self.string("general.architecture")?))?,"clean_up_tokenization_spaces":false,"bos_token":special("bos",true)?,"eos_token":special("eos",false)?,"pad_token":special("padding",true)?,"added_tokens_decoder":decoder,"justfit_family":if inkling {"inkling"} else {"qwen"}});
         Ok(BTreeMap::from([
             (
                 "tokenizer/tokenizer.json".into(),
@@ -494,6 +554,10 @@ impl Metadata {
 impl Metadata {
     pub fn require_loadable(&self) -> Result<()> {
         let arch = self.string("general.architecture")?;
+        if arch == "inkling2_loop" {
+            // InklingCore checks its own tensors and formats when it loads.
+            return Ok(());
+        }
         if !matches!(arch, "qwen35" | "qwen35moe") {
             return Err("unsupported GGUF target family".into());
         }
@@ -677,5 +741,28 @@ mod tokenizer_tests {
             serde_json::from_slice(&files["tokenizer/tokenizer_config.json"]).unwrap();
         assert_eq!(config["eos_token"], "<eos>");
         assert_eq!(config["model_max_length"], 4096);
+    }
+    #[test]
+    fn whole_word_vocabulary_hit_only_for_inkling() {
+        // "abc" is in the vocabulary but no merge builds it: Inkling's tokenizer.json
+        // (ignore_merges) takes it whole, Qwen's splits it by merges.
+        let direct = |b: u32| (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b);
+        let mut extra = 0;
+        let mut tokens: Vec<String> = (0..256).map(|b| {
+            let code = if direct(b) { b } else { extra += 1; 255 + extra };
+            char::from_u32(code).unwrap().to_string()
+        }).collect();
+        tokens.extend(["ab".into(), "abc".into(), "<eos>".into()]);
+        let mut kinds = vec![1; tokens.len()];
+        *kinds.last_mut().unwrap() = 3;
+        let encode = |arch: &str, pre: &str| {
+            let values = json!({"general.architecture":arch,format!("{arch}.context_length"):4096,"tokenizer.ggml.model":"gpt2","tokenizer.ggml.pre":pre,"tokenizer.ggml.tokens":tokens,"tokenizer.ggml.token_type":kinds,"tokenizer.ggml.merges":["a b"],"tokenizer.ggml.eos_token_id":258,"tokenizer.chat_template":"{{ messages }}"});
+            let metadata = Metadata { values: values.as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect(), tensors: BTreeMap::new() };
+            let files = metadata.tokenizer_files().unwrap();
+            let tokenizer = tokenizers::Tokenizer::from_bytes(&files["tokenizer/tokenizer.json"]).unwrap();
+            tokenizer.encode("abc", false).unwrap().get_ids().to_vec()
+        };
+        assert_eq!(encode("inkling2_loop", "inkling2"), [257]);
+        assert_eq!(encode("qwen35", "qwen35"), [256, u32::from(b'c')]);
     }
 }

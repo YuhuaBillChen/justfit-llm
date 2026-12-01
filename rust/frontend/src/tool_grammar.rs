@@ -75,3 +75,25 @@ pub fn build(policy:&Policy,thinking:bool,response:Option<&Value>,compatible:&mu
     if thinking{main.push("think: TEXT <[248069]>".into());}main.extend(calls);main.push(WS.into());main.push(r"TEXT: /(?s:.*)/ & ~/(?s:.*)(<tool_call>|<\/think>)(?s:.*)/".into());
     sides.insert(0,json!({"name":"tool_output","lark_grammar":main.join("\n")+"\n"}));Ok(json!({"grammars":sides}))
 }
+/// Inkling 2's tool frame: a call is a message `<|message_model|>NAME
+/// <|content_invoke_tool_json|>{"name":NAME,"args":{...}}<|end_message|>`, an
+/// answer `<|message_model|><|content_text|>...<|end_message|>`, and thinking
+/// an optional first message. ids: model, text, thinking, end_message, invoke.
+pub fn build_inkling(policy:&Policy,thinking:bool,response:Option<&Value>,compatible:&mut impl FnMut(Value)->Result<Value>,ids:[u32;5])->Result<Value> {
+    let [model,text,think,end,invoke]=ids;
+    let mut main=vec!["%llguidance {}".to_string()];let mut calls=Vec::new();
+    for (index,name) in policy.schemas.keys().enumerate() {
+        let arguments=if policy.strict.contains(name){compatible(tool_arguments::strict_schema(&policy.schemas[name]))?}else{compatible(json!({"type":"object"}))?};
+        calls.push(format!("call_{index}"));
+        main.push(format!("call_{index}: <[{model}]> {} <[{invoke}]> {} %json {} {} <[{end}]>",quoted(name),quoted(&format!("{{\"name\":{},\"args\":",json!(name))),arguments,quoted("}")));
+    }
+    let call=format!("({})",calls.join(" | "));
+    let calls_rule=if policy.parallel{format!("{call}+")}else{call.clone()};
+    let answer=match response {Some(schema)=>format!("<[{model}]> <[{text}]> %json {} <[{end}]>",compatible(schema.clone())?),None=>format!("<[{model}]> <[{text}]> TEXT <[{end}]>")};
+    let body=if calls.is_empty(){"answer".to_string()}else if policy.required{"calls".to_string()}else{"(answer | calls)".to_string()};
+    main.insert(1,format!("start: {}{body}",if thinking{"think? "}else{""}));
+    main.push(format!("calls: {calls_rule}"));main.push(format!("answer: {answer}"));
+    if thinking{main.push(format!("think: <[{model}]> <[{think}]> TEXT <[{end}]>"));}
+    main.push(r"TEXT: /(?s:.*)/".into());
+    Ok(json!({"grammars":[{"name":"tool_output","lark_grammar":main.join("\n")+"\n"}]}))
+}

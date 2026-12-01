@@ -62,7 +62,7 @@ void requireLanes(uint32_t lanes) {
     throw std::invalid_argument("invalid draft batch width");
 }
 
-enum class KernelLayout : uint8_t { Hidden5120, Hidden2048 };
+enum class KernelLayout : uint8_t { Hidden5120, Hidden2048, Hidden2304 };
 
 // The compiled draft (metal/abi/DraftAttention.h) of each hidden size the
 // convolution kernels take.
@@ -80,6 +80,8 @@ enum class KernelLayout : uint8_t { Hidden5120, Hidden2048 };
     return KernelLayout::Hidden5120;
   if (shape == compiled(2048))
     return KernelLayout::Hidden2048;
+  if (shape == compiled(2304))
+    return KernelLayout::Hidden2304;
   throw std::invalid_argument("unsupported compiled draft attention shape");
 }
 
@@ -121,14 +123,20 @@ void DraftAttention::addConvolution(metal::CommandGraph &graph,
   requireBytes(buffers.input, workspace.convolutionBytes, "draft convolution input");
   requireBytes(buffers.output, workspace.convolutionBytes, "draft convolution output");
   requireBytes(buffers.residual, workspace.convolutionBytes, "draft convolution residual");
-  requireBytes(buffers.dynamic, uint64_t{lanes} * kRows * shape.dynamicSize * 2, "draft dynamic convolution");
+  requireBytes(buffers.dynamic, uint64_t{lanes} * kRows * draft_dynamic_storage_width(shape.hiddenSize) * 2,
+               "draft dynamic convolution");
   requireBytes(buffers.weights,
                uint64_t{JUSTFIT_DRAFT_CONVOLUTION_STAGES} * JUSTFIT_DRAFT_CONVOLUTION_TAPS * shape.hiddenSize * 2,
                "draft convolution weight");
   const KernelLayout kernel = kernelShape(shape);
   const DraftConvBatchParams params{finish};
-  graph.add(kernel == KernelLayout::Hidden5120 ? "draft_conv"
-                                               : "draft_conv_h2048",
+  const char *pipeline = nullptr;
+  switch (kernel) {
+  case KernelLayout::Hidden5120: pipeline = "draft_conv"; break;
+  case KernelLayout::Hidden2048: pipeline = "draft_conv_h2048"; break;
+  case KernelLayout::Hidden2304: pipeline = "draft_conv_h2304"; break;
+  }
+  graph.add(pipeline,
             {std::move(buffers.input), std::move(buffers.dynamic),
              std::move(buffers.weights), std::move(buffers.residual),
              std::move(buffers.output)},

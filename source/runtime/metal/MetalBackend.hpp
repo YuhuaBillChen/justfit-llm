@@ -152,6 +152,7 @@ struct ComputeDispatch {
   std::vector<BytesBinding> bytes;
   DispatchSize threadgroups;
   DispatchSize threadsPerThreadgroup;
+  int32_t indirectBinding = -1;
 };
 
 // Orders a command against another agent, such as the Neural Engine, after

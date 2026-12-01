@@ -129,6 +129,8 @@ enum class PersistStatus : uint8_t {
   Busy,
   // Nothing to keep: the point is gone, or its conversation went on from it.
   Unneeded,
+  // Its state cannot be written yet (offloadDeferred); a later step may.
+  Deferred,
   // The tier cannot keep it: its quota holds nothing to give up, or its
   // writes failed.
   Refused,
@@ -226,6 +228,11 @@ public:
   [[nodiscard]] bool contains(uint64_t kvBlock) const noexcept;
   // An ordinary state, in either tier.
   [[nodiscard]] bool ordinary(uint64_t kvBlock) const noexcept;
+  // A disk copy exists or the RAM copy can write one (persist). Host-only
+  // states (Inkling lanes) cannot.
+  [[nodiscard]] bool writable(uint64_t kvBlock) const noexcept;
+  // Its RAM copy is writable later but not now (CompositeState::offloadDeferred).
+  [[nodiscard]] bool deferred(uint64_t kvBlock) const noexcept;
   // The size of the state at this block; zero without one.
   [[nodiscard]] uint64_t bytes(uint64_t kvBlock) const noexcept;
   // A RAM copy exists.

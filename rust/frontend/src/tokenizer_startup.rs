@@ -6,6 +6,16 @@ use tokenizers::Tokenizer;
 
 pub fn validate(tokenizer: &Tokenizer, config: &Value) -> Result<()> {
     let vocabulary=tokenizer.get_vocab(true);
+    // Non-Qwen families (Inkling 2) carry their own markers; the engine checks
+    // its vocabulary against the GGUF.
+    if config["justfit_family"].as_str().is_some_and(|f|f!="qwen") {
+        let eos=&config["eos_token"];
+        let eos=eos.as_str().or_else(||eos["content"].as_str());
+        if vocabulary.is_empty() || !eos.is_some_and(|eos|vocabulary.contains_key(eos)) {
+            return Err(bad("tokenizer EOS token is not in its vocabulary"));
+        }
+        return Ok(());
+    }
     if vocabulary.is_empty() || vocabulary.values().any(|id|*id>=248320) {
         return Err(bad("tokenizer vocabulary does not fit the native model"));
     }

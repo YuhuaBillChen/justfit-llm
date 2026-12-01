@@ -139,6 +139,12 @@ const SourceTensor &SafetensorsCheckpoint::require(std::string_view name) const 
   if (!tensor) throw WeightStoreError("missing source tensor: " + std::string(name));
   return *tensor;
 }
+std::vector<std::string> SafetensorsCheckpoint::names() const {
+  std::vector<std::string> result;
+  result.reserve(impl_->tensors.size());
+  for (const auto &[name, tensor] : impl_->tensors) result.push_back(name);
+  return result;
+}
 void SafetensorsCheckpoint::checkUnchanged() const { for (const auto &source : impl_->files) source->checkUnchanged(); }
 
 } // namespace justfit::model

@@ -44,6 +44,9 @@ struct ModelDescriptor final {
   // installer verifies at every start (inspectModelRoot): what every
   // image is written from (WeightFileRecord).
   std::string sourceIdentity;
+  // An Inkling 2 (inkling2_loop) GGUF model: target, draft and vision above
+  // are unused placeholders; the core reads its own layout from the GGUF.
+  bool inkling = false;
 
   // A source model's draft is a DFlash2 checkpoint; a package carries its
   // own draft.
@@ -57,6 +60,8 @@ struct ModelDescriptor final {
     return visionSource != VisionSource::None;
   }
   [[nodiscard]] std::string_view family() const noexcept {
+    if (inkling)
+      return "Inkling-2-Mini";
     return std::visit([](const auto &layout) { return layout.family; }, target);
   }
   [[nodiscard]] bool valid() const noexcept;

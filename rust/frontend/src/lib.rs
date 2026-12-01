@@ -461,10 +461,15 @@ impl Frontend {
         if body["add_generation_prompt"]!=false&&!crate::vision::has_media(body){
             check()?;let mut history=body.clone();history["add_generation_prompt"]=json!(false);
             let prefix=self.render_checked(&history,check)?;
-            if !prompt.strip_prefix(&prefix).is_some_and(|suffix|!suffix.is_empty()){return Err(bad("chat template must end with an assistant generation prefix"))}
+            if !prompt.strip_prefix(&prefix).is_some_and(|suffix|!suffix.is_empty()||self.open_generation()){return Err(bad("chat template must end with an assistant generation prefix"))}
         }Ok(prompt)
     }
     pub fn render(&self, body: &Value) -> Result<String> {self.render_checked(body,&||Ok(()))}
+    /// Inkling 2's template ends at the last message: the model writes its own
+    /// role and content-type markers, so the generation prefix is empty.
+    pub(crate) fn open_generation(&self)->bool{
+        self.chat_templates.entries.values().any(|template|template.source.contains("<|content_model_end_sampling|>"))
+    }
     pub fn render_checked(&self,body:&Value,check:&dyn Fn()->Result<()>)->Result<String>{
         check()?;
         if crate::vision::has_media(body){return self.media_render_checked(body,check)}

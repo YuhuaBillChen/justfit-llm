@@ -5,8 +5,15 @@
 #include "model/Crc32c.hpp"
 
 #include <fcntl.h>
+#include <sys/attr.h>
+#include <sys/mount.h>
+#include <sys/param.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <cctype>
+#include <cstdio>
 
 #include <algorithm>
 #include <bit>
@@ -332,10 +339,126 @@ std::optional<SlotRecord> decodeRecord(std::span<const std::byte> record, uint32
   return SlotRecord{index, head.payloadBytes, head.payloadChecksum, {label.begin(), label.end()}};
 }
 
+bool isVolumesPath(const std::filesystem::path &path) {
+  const std::string s = path.lexically_normal().string();
+  return s == "/Volumes" || s.rfind("/Volumes/", 0) == 0 ||
+         s == "/private/Volumes" || s.rfind("/private/Volumes/", 0) == 0;
+}
+
+std::string normalizeUuid(std::string_view raw) {
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front()))) raw.remove_prefix(1);
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back()))) raw.remove_suffix(1);
+  if (raw.size() != 36)
+    throw std::runtime_error("invalid JUSTFIT_CACHE_VOLUME_UUID (expected 36-char UUID): " + std::string(raw));
+  std::string out;
+  out.reserve(36);
+  for (size_t i = 0; i < 36; ++i) {
+    const unsigned char ch = static_cast<unsigned char>(raw[i]);
+    if (i == 8 || i == 13 || i == 18 || i == 23) {
+      if (ch != '-')
+        throw std::runtime_error("invalid JUSTFIT_CACHE_VOLUME_UUID format: " + std::string(raw));
+      out.push_back('-');
+    } else {
+      if (!std::isxdigit(ch))
+        throw std::runtime_error("invalid JUSTFIT_CACHE_VOLUME_UUID hex digit: " + std::string(raw));
+      out.push_back(static_cast<char>(std::toupper(ch)));
+    }
+  }
+  return out;
+}
+
+std::string readFdVolumeUuid(int fd) {
+  struct VolUuidBuf {
+    uint32_t length;
+    uint8_t uuid[16];
+  } __attribute__((aligned(4), packed));
+  attrlist attrs{};
+  attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
+  attrs.volattr = ATTR_VOL_INFO | ATTR_VOL_UUID;
+  VolUuidBuf buf{};
+  if (::fgetattrlist(fd, &attrs, &buf, sizeof(buf), 0) < 0)
+    throw std::system_error(errno, std::generic_category(), "read cache volume UUID (fgetattrlist)");
+  if (buf.length < sizeof(buf))
+    throw std::runtime_error("cache volume UUID unavailable on target filesystem");
+  char text[37];
+  std::snprintf(text, sizeof(text),
+                "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                buf.uuid[0], buf.uuid[1], buf.uuid[2], buf.uuid[3],
+                buf.uuid[4], buf.uuid[5], buf.uuid[6], buf.uuid[7],
+                buf.uuid[8], buf.uuid[9], buf.uuid[10], buf.uuid[11],
+                buf.uuid[12], buf.uuid[13], buf.uuid[14], buf.uuid[15]);
+  return std::string(text);
+}
+
+dev_t verifyCacheFdVolume(int fd, const std::filesystem::path &requestedDir,
+                          std::optional<dev_t> expectedDev) {
+  struct stat st {};
+  if (::fstat(fd, &st) < 0)
+    throw std::system_error(errno, std::generic_category(), "fstat cache fd");
+  if (expectedDev.has_value() && st.st_dev != *expectedDev)
+    throw std::runtime_error("cache slot file device changed between directory check and open");
+  struct statfs sfs {};
+  if (::fstatfs(fd, &sfs) < 0)
+    throw std::system_error(errno, std::generic_category(), "fstatfs cache fd");
+  const std::string_view mnt(sfs.f_mntonname);
+
+  const char *uuidEnv = std::getenv("JUSTFIT_CACHE_VOLUME_UUID");
+  const char *mountEnv = std::getenv("JUSTFIT_CACHE_MOUNTPOINT");
+  const char *extEnv = std::getenv("JUSTFIT_CACHE_REQUIRE_EXTERNAL");
+  const bool hasUuid = uuidEnv && *uuidEnv;
+  const bool hasMount = mountEnv && *mountEnv;
+  const bool requireExternal =
+      isVolumesPath(requestedDir) ||
+      (extEnv && *extEnv && std::strcmp(extEnv, "0") != 0) ||
+      hasUuid || hasMount;
+
+  if (requireExternal) {
+    struct stat rootSt {};
+    if (::stat("/", &rootSt) < 0)
+      throw std::system_error(errno, std::generic_category(), "stat root volume");
+    struct stat dataSt {};
+    const bool hasDataSt = (::stat("/System/Volumes/Data", &dataSt) == 0);
+    const bool onRootOrInternal =
+        ((sfs.f_flags & MNT_ROOTFS) != 0) ||
+        (st.st_dev == rootSt.st_dev) ||
+        (hasDataSt && st.st_dev == dataSt.st_dev) ||
+        (mnt == "/") ||
+        (mnt.rfind("/System/Volumes/", 0) == 0);
+    if (onRootOrInternal) {
+      throw std::runtime_error(
+          "SSD cache target resolves to internal/root volume (refusing internal disk write): " +
+          requestedDir.string() + " [mnt=" + std::string(mnt) + "]");
+    }
+  }
+  if (hasMount && mnt != std::string_view(mountEnv)) {
+    throw std::runtime_error("SSD cache volume mountpoint mismatch: got " + std::string(mnt) +
+                             ", expected " + std::string(mountEnv));
+  }
+  if (hasUuid) {
+    const std::string want = normalizeUuid(uuidEnv);
+    const std::string got = readFdVolumeUuid(fd);
+    if (got != want) {
+      throw std::runtime_error("SSD cache volume UUID mismatch: got " + got +
+                               ", expected " + want);
+    }
+  }
+  return st.st_dev;
+}
+
+bool isFatalIoError(int err) noexcept {
+  return err == EIO || err == ENXIO || err == ESTALE || err == EBADF;
+}
+
 int openPersistent(const std::filesystem::path &path, const char *what) {
   const int descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (descriptor < 0)
     throw std::system_error(errno, std::generic_category(), what);
+  try {
+    static_cast<void>(verifyCacheFdVolume(descriptor, path.parent_path(), std::nullopt));
+  } catch (...) {
+    ::close(descriptor);
+    throw;
+  }
   return descriptor;
 }
 
@@ -350,15 +473,52 @@ uint64_t fileBytes(int descriptor, const char *what) {
 SlotFile::SlotFile(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget)
     : backing_(std::make_shared<Backing>()) {
   prepare(slotBytes, std::move(budget));
-  std::string name = (std::filesystem::temp_directory_path() / "justfit-cache-XXXXXX").string();
-  backing_->descriptor = ::mkstemp(name.data());
-  if (backing_->descriptor < 0)
-    throw std::system_error(errno, std::generic_category(), "create slot file");
-  const int unlinked = ::unlink(name.c_str());
-  if (unlinked < 0)
+  std::filesystem::path directory;
+  if (const char *custom = std::getenv("JUSTFIT_CACHE_TMPDIR"); custom && *custom) {
+    directory = custom;
+  } else {
+    directory = std::filesystem::temp_directory_path();
+  }
+  // Open and validate the directory fd BEFORE creating any file so rejected
+  // internal/wrong-volume directories never incur a single filesystem creation.
+  const int dirFd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dirFd < 0) {
+    throw std::runtime_error("SSD cache directory is missing or inaccessible: " +
+                             directory.string() + " (" + std::strerror(errno) + ")");
+  }
+  struct DirGuard {
+    int fd;
+    ~DirGuard() { if (fd >= 0) ::close(fd); }
+  } dirGuard{dirFd};
+
+  const dev_t dirDev = verifyCacheFdVolume(dirFd, directory, std::nullopt);
+
+  // Create and immediately unlink relative to dirFd (no path TOCTOU race).
+  int slotFd = -1;
+  char leaf[48];
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    uint64_t rnd = 0;
+    ::arc4random_buf(&rnd, sizeof(rnd));
+    std::snprintf(leaf, sizeof(leaf), "justfit-cache-%016llx",
+                  static_cast<unsigned long long>(rnd));
+    slotFd = ::openat(dirFd, leaf, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (slotFd >= 0) break;
+    if (errno != EEXIST)
+      throw std::system_error(errno, std::generic_category(), "create slot file");
+  }
+  if (slotFd < 0)
+    throw std::runtime_error("create slot file: failed to allocate unique name");
+  backing_->descriptor = slotFd;
+
+  if (::unlinkat(dirFd, leaf, 0) < 0)
     throw std::system_error(errno, std::generic_category(), "unlink slot file");
-  if (::fcntl(backing_->descriptor, F_SETFD, FD_CLOEXEC) < 0)
-    throw std::system_error(errno, std::generic_category(), "close-on-exec slot file");
+
+  // Re-verify the opened slot fd itself (fstat + fstatfs + volume UUID).
+  struct stat slotSt {};
+  if (::fstat(backing_->descriptor, &slotSt) < 0 || !S_ISREG(slotSt.st_mode))
+    throw std::runtime_error("slot file fd is not a regular file");
+  static_cast<void>(verifyCacheFdVolume(backing_->descriptor, directory, dirDev));
+
   uncache();
   worker_ = std::thread([this] { run(); });
 }
@@ -605,6 +765,17 @@ std::shared_ptr<SlotFile::Operation> SlotFile::synchronize(std::function<void()>
       std::move(completion));
 }
 
+uint64_t SlotFile::lastHourWrittenBytes() const noexcept {
+  return backing_->budget ? backing_->budget->lastHourWrittenBytes() : 0;
+}
+
+uint64_t SlotFile::freeBytes() const noexcept {
+  struct statfs volume;
+  if (::fstatfs(backing_->descriptor, &volume) != 0)
+    return 0;
+  return uint64_t(volume.f_bavail) * uint64_t(volume.f_bsize);
+}
+
 void SlotFile::seal() noexcept {
   std::lock_guard lock(backing_->mutex);
   backing_->sealed = true;
@@ -684,7 +855,10 @@ void SlotFile::punchHole(uint32_t index) noexcept {
   fpunchhole_t hole{0, 0, slotOffset(index, backing.slotBytes),
                     static_cast<off_t>(backing.slotBytes)};
   if (::fcntl(backing.descriptor, F_PUNCHHOLE, &hole) < 0) {
-    reportPunchFailure(errno);
+    const int err = errno;
+    if (isFatalIoError(err))
+      backing.failed.store(true, std::memory_order_relaxed);
+    reportPunchFailure(err);
     return;
   }
   backing.backed[index] = false;
@@ -713,7 +887,7 @@ std::shared_ptr<SlotFile::Operation> SlotFile::write(
     const auto store = [&backing](const std::byte *data, size_t bytes, off_t offset) {
       const auto count = ::pwrite(backing.descriptor, data, bytes, offset);
       if (count > 0)
-        backing.budget->written_.fetch_add(count, std::memory_order_relaxed);
+        backing.budget->noteWritten(uint64_t(count));
       return count;
     };
     slot->written_ = false;
@@ -772,10 +946,14 @@ std::shared_ptr<SlotFile::Operation> SlotFile::read(
     if (verify && totalBytes(destination) != slot->payloadBytes_) return false;
     uint32_t checksum = 0;
     const off_t start = slotOffset(slot->index_, backing.slotBytes);
-    const auto load = [&backing](std::byte *data, size_t bytes, off_t offset) {
+    int readErrno = 0;
+    const auto load = [&backing, &readErrno](std::byte *data, size_t bytes, off_t offset) {
+      readErrno = 0;
       const auto count = ::pread(backing.descriptor, data, bytes, offset);
       if (count > 0)
         backing.budget->read_.fetch_add(count, std::memory_order_relaxed);
+      else if (count < 0)
+        readErrno = errno;
       return count;
     };
     Pieces pieces(destination);
@@ -784,7 +962,11 @@ std::shared_ptr<SlotFile::Operation> SlotFile::read(
       const off_t offset = start + static_cast<off_t>(done);
       if (const auto run = pieces.directRun(); !run.empty()) {
         const auto chunk = run.first(kChunkBytes);
-        if (!moveChunk(chunk, offset, load)) return false;
+        if (!moveChunk(chunk, offset, load)) {
+          if (isFatalIoError(readErrno))
+            backing.failed.store(true, std::memory_order_relaxed);
+          return false;
+        }
         if (verify)
           checksum = crc32c(chunk, checksum);
         pieces.skip(kChunkBytes);
@@ -793,7 +975,11 @@ std::shared_ptr<SlotFile::Operation> SlotFile::read(
       }
       const auto chunk = buffer.first(
           pieces.gatherBytes(std::min<uint64_t>(buffer.size(), backing.slotBytes - done)));
-      if (!moveChunk(chunk, offset, load)) return false;
+      if (!moveChunk(chunk, offset, load)) {
+        if (isFatalIoError(readErrno))
+          backing.failed.store(true, std::memory_order_relaxed);
+        return false;
+      }
       size_t used = 0;
       for (auto piece = pieces.next(chunk.size()); !piece.empty();
            piece = pieces.next(chunk.size() - used)) {

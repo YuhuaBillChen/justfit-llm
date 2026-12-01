@@ -507,6 +507,7 @@ impl Vision {
             tools: None,
             response_schema: None,
             internal_start: false,
+            answer_only: false,
             prompt_token_ids: None,
             rendered_prompt: None,
             })

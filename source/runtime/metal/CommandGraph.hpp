@@ -51,6 +51,11 @@ public:
                               payloads_.back().data(), sizeof(Params)});
   }
 
+  // gpuIndirectGrid points at three packed uint32s in this bound buffer.
+  void gpuIndirectGrid(uint32_t binding) {
+    dispatches_.back().indirectBinding = static_cast<int32_t>(binding);
+  }
+
   // Event steps after the dispatches added so far (EventStep): signal once
   // all earlier work has completed, or hold all later work until the event
   // reaches value.

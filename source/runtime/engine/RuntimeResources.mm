@@ -6,6 +6,7 @@
 #include "StderrLine.hpp"
 #include "engine/DiskLabels.hpp"
 #include "engine/Engine.hpp"
+#include "model/InklingState.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "model/WeightStore.hpp"
 #include "model/PhaseResidency.hpp"
@@ -101,7 +102,8 @@ PersistentCacheFiles openPersistentCache(const std::filesystem::path &root,
                                          const std::string &cacheNamespace,
                                          uint64_t kvSlotBytes, uint64_t stateSlotBytes,
                                          const std::shared_ptr<model::DiskBudget> &budget,
-                                         const std::function<bool()> &cancelled) {
+                                         const std::function<bool()> &cancelled,
+                                         uint32_t stateLabelBytes = sizeof(StateLabel)) {
   try {
     PersistentCacheFiles files;
     files.directory = CacheDirectory::open(root, cacheNamespace, kCacheLockWait,
@@ -122,7 +124,7 @@ PersistentCacheFiles openPersistentCache(const std::filesystem::path &root,
     files.states = std::make_shared<model::SlotFile>(
         stateSlotBytes, budget,
         model::SlotFile::Persistence{files.directory->stateSlots(),
-                                     files.directory->stateRecords(), tag, sizeof(StateLabel)});
+                                     files.directory->stateRecords(), tag, stateLabelBytes});
     return files;
   } catch (const std::exception &error) {
     logLine("Persistent cache disabled (", error.what(), "); this process keeps a temporary cache.");
@@ -169,7 +171,7 @@ std::array<uint8_t, 32> parseSha256(std::string_view value) {
 
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
-      !loaded.draft.actualAllocatedBytes ||
+      (!loaded.inkling && !loaded.draft.actualAllocatedBytes) ||
       (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes) ||
       loaded.manifestFingerprintSha256.empty() ||
       loaded.targetManifestFingerprint().empty()) {
@@ -218,7 +220,8 @@ makeRuntimeCacheIdentity(std::string_view combinedManifestSha256,
 }
 
 std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
-                                     const model::CompositeStateLayout &states) {
+                                     const model::CompositeStateLayout &states,
+                                     std::string_view stateGeometry) {
   const kv::Layout &kv = identity.kvLayout;
   const model::GdnStateLayout &gdn = states.target;
   const model::DraftStateLayout &draft = states.draft;
@@ -232,6 +235,8 @@ std::string persistentCacheNamespace(const RuntimeCacheIdentity &identity,
             << ' ' << gdn.recurrentColumns << '\n'
             << "draft " << draft.layers << ' ' << draft.kvHeads << ' ' << draft.headDimension << ' '
             << JUSTFIT_DRAFT_SLIDING_WINDOW << '\n';
+  // A model whose lane state is not the GDN layout names its own geometry.
+  if (!stateGeometry.empty()) canonical << stateGeometry << '\n';
   if (model::compactGdnEnabled()) canonical << "gdn-codec int8-rank4-shared-bf16-v1\n";
   if (kv.format == kv::Format::TQ4) {
     if (model::tq4WindowEnabled()) canonical << "tq4-window bf16-ring-v1\n";
@@ -287,6 +292,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         "host memory probe, build id, and a merge-aligned image patch limit no "
         "larger than the protocol's are required");
   }
+  // Inkling runs TQ4 or BFloat16 KV (its kernels read no Int8 pages).
+  const kv::Format kvFormat =
+      config.model.inkling && config.kvFormat == kv::Format::Int8 ? kv::Format::BFloat16 : config.kvFormat;
   std::unique_ptr<metal::MetalBackend> backend;
   try {
     backend = std::make_unique<metal::MetalBackend>(config.metallibPath.string(),
@@ -337,7 +345,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // disk KV cannot preserve a restorable prefix, so the tier stays off.
   std::shared_ptr<model::DiskBudget> diskBudget;
   std::shared_ptr<model::SlotFile> stateFile;
-  const uint64_t stateBytes = config.model.stateLayout.cachedBytes();
+  uint64_t stateBytes = config.model.stateLayout.cachedBytes();
   if (config.maximumCacheDiskBytes) {
     diskBudget = std::make_shared<model::DiskBudget>(config.maximumCacheDiskBytes);
     try {
@@ -360,7 +368,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // the KV runway and any disk tier state staging; the full plan below adds
     // the arenas.
     kv::Layout kvLayout = config.model.targetKvLayout;
-    kvLayout.format = config.kvFormat;
+    kvLayout.format = kvFormat;
     uint64_t fixedBytes = 0;
     for (const uint64_t bytes :
          {model::modelWeightBytes(config.modelRoot, config.model),
@@ -423,7 +431,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   ops::ExecutionPlans operators(device);
   model::ModelMemoryPlan modelMemoryPlan;
   try {
-    modelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, config.kvFormat);
+    modelMemoryPlan = model::plannedRuntimeMemory(loaded, operators, kvFormat);
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(
         RuntimeResourceStage::MemoryPlanning,
@@ -448,7 +456,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     };
     ModelMemoryProfile modelProfile{
         loaded.name(), loaded.maximumContextTokens(),
-        loaded.targetKvLayout(config.kvFormat), footprint};
+        loaded.targetKvLayout(kvFormat), footprint};
     return evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
   };
   EngineMemoryPlanResult planResult = planMemory(0);
@@ -464,7 +472,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     cacheIdentity = makeRuntimeCacheIdentity(
         loaded.manifestFingerprintSha256,
         loaded.targetManifestFingerprint(), config.buildId,
-        loaded.targetKvLayout(config.kvFormat));
+        loaded.targetKvLayout(kvFormat));
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading,
                                 error.what(),
@@ -486,7 +494,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     logLine("Kernel policy for GPU family ", device.appleGpuFamily,
             " with ", device.gpuCoreCount, " cores.");
     AneFfnStart aneFfn =
-        startAneFfn(aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, config.cancelled),
+        startAneFfn(aneFfnModel(*backend, loaded, operators, kvFormat, config.buildId, config.cancelled),
                     config.aneFfn,
                     requestedContextTokens, planMemory, config.cancelled);
     if (aneFfn.plan)
@@ -499,25 +507,48 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         (budget.hardBudgetBytes + budget.kvExtentBytes - 1) / budget.kvExtentBytes,
         std::numeric_limits<uint32_t>::max() / budget.kvExtentPages);
     auto kvPages = std::make_unique<kv::PageStorage>(
-        *backend, memoryGovernor->allocationAdmission(), loaded.targetKvLayout(config.kvFormat),
+        *backend, memoryGovernor->allocationAdmission(), loaded.targetKvLayout(kvFormat),
         static_cast<uint32_t>(poolExtents * budget.kvExtentPages), budget.kvExtentPages);
     auto kvPool = std::make_unique<KvPool>(*kvPages, model::ExecutionLimits::warmupKvPages);
     // A persistent tier keeps its files in a cache directory of its own.
     // When another process holds it or it cannot be used, the tier keeps
     // temporary files, as without one.
     PersistentCacheFiles persistentCache;
+    // Inkling's lane state is not the descriptor's GDN layout: its slot holds
+    // the real serialized lane (planning keeps InklingRuntime's lane bytes).
+    std::string stateGeometry;
+    if (loaded.inkling) {
+      stateBytes = model::inklingStateBytes(*loaded.inkling, kvFormat);
+      stateGeometry = model::inklingStateGeometry(*loaded.inkling, kvFormat);
+      if (stateFile)
+        stateFile = std::make_shared<model::SlotFile>(
+            model::SlotFile::slotBytesFor(stateBytes + model::kInklingTrailerBytes), diskBudget);
+      logLine("Inkling state: ", stateBytes, " bytes per lane; ", stateGeometry);
+    }
     if (stateFile && !config.persistentCacheRoot.empty()) {
       persistentCache = openPersistentCache(
           config.persistentCacheRoot,
-          persistentCacheNamespace(cacheIdentity, loaded.stateLayout()),
+          persistentCacheNamespace(cacheIdentity, loaded.stateLayout(), stateGeometry),
           model::SlotFile::slotBytesFor(kvPages->bytesPerPage()), stateFile->slotBytes(),
-          diskBudget, config.cancelled);
-      if (persistentCache.directory)
+          diskBudget, config.cancelled,
+          loaded.inkling ? uint32_t(sizeof(StateLabel) + model::kInklingLabelTailBytes)
+                         : uint32_t(sizeof(StateLabel)));
+      if (persistentCache.directory) {
         stateFile = persistentCache.states;
+        const auto window = persistentCache.directory->path() / "write-window";
+        logLine("Write window ", window.string(), diskBudget->attachWindow(window) ? "" : " (unusable)", ": ",
+                diskBudget->windowRestored() ? "restored " : "new, ", diskBudget->windowRestoredBytes(),
+                " bytes written within the last hour by earlier processes.");
+      }
     }
     auto stateStorage = std::make_unique<model::QwenStateStorage>(
         *backend, memoryGovernor->allocationAdmission(), loaded.stateLayout(),
         stateFile);
+    if (loaded.inkling && stateFile)
+      stateStorage->adoptOverride = [file = stateFile, bytes = stateBytes](const model::SlotRecord &record,
+                                                                           uint32_t tokens) {
+        return model::InklingState::adopt(file, bytes, record, tokens);
+      };
     std::unique_ptr<KvPageTier> kvTier;
     if (diskBudget) {
       try {
@@ -528,7 +559,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                           : std::make_shared<model::SlotFile>(slotBytes, diskBudget));
         logLine("SSD cache: ", config.maximumCacheDiskBytes / kMiB, " MiB for KV pages of ",
                 slotBytes / 1024, " KiB and states of ", stateBytes / kMiB,
-                " MiB; writes pin admitted immutable state snapshots.");
+                " MiB (", stateBytes, " B, slot ", stateFile ? stateFile->slotBytes() : 0,
+                " B); writes pin admitted immutable state snapshots.");
       } catch (const std::exception &error) {
         // The persistent files are open by now; without the tier nothing
         // would keep or replace their copies.
@@ -539,6 +571,24 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       }
     }
     auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), diskBudget);
+    cache->setStateGeometry(stateFile ? stateFile->slotBytes() : 0, stateBytes);
+    if (loaded.inkling)
+      cache->setModelActivity([] { return model::inklingLanesBusy(); }, [] { return model::inklingLanesQuiet(); });
+    if (loaded.inkling)
+      cache->setHostStateCap(
+          [] { return model::inklingHostStates().load() > model::inklingHostStateCap(); },
+          [](uint32_t dropped, bool over) {
+            auto &io = model::inklingStateIo();
+            io.hostRamTrimmed += dropped;
+            const uint64_t live = model::inklingHostStates().load();
+            for (uint64_t seen = io.hostStatesPeakAfterTrim.load();
+                 live > seen && !io.hostStatesPeakAfterTrim.compare_exchange_weak(seen, live);) {
+            }
+            if (over && !io.hostOvershooting.exchange(true))
+              ++io.hostCapOvershootEpisodes;
+            if (!over)
+              io.hostOvershooting = false;
+          });
 
     if (stateStorage->actualAllocatedBytes() != 0) {
       throw std::runtime_error("lane state was allocated eagerly");
@@ -724,8 +774,9 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
 AneFfnModel aneFfnModel(metal::MetalBackend &backend, const model::LoadedModel &loaded,
                         const ops::ExecutionPlans &operators, kv::Format format, std::string_view buildId,
                         std::function<bool()> cancelled) {
-  auto layers = std::make_shared<const std::vector<ops::SwiGluProjections>>(model::aneFfnLayers(loaded));
   AneFfnModel model;
+  if (loaded.inkling) return model; // no dense FFN for the Neural Engine split
+  auto layers = std::make_shared<const std::vector<ops::SwiGluProjections>>(model::aneFfnLayers(loaded));
   model.dense = !layers->empty();
   if (!model.dense) return model;
   if (const char *reason = ops::AneFfn::unsupported(*layers)) {

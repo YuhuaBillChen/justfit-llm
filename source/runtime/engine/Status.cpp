@@ -1,5 +1,6 @@
 // Modified for JustFit: product identity and integration.
 #include "engine/Status.hpp"
+#include "model/InklingState.hpp"
 
 #include "engine/Json.hpp"
 #include "engine/Protocol.hpp"
@@ -201,6 +202,79 @@ std::string runtimeStatusJson(
       << ",\"persistent\":" << boolean(resources.persistent)
       << ",\"kv_copies\":" << resources.kvTier.copies
       << ",\"kv_copy_failures\":" << resources.kvTier.copyFailures
+      << ",\"state_slot_bytes\":" << resources.kvTier.stateSlotBytes
+      << ",\"lane_state_bytes\":" << resources.kvTier.laneStateBytes
+      << ",\"state_slot_capacity\":"
+      << (resources.kvTier.stateSlotBytes ? resources.kvTier.capacityBytes / resources.kvTier.stateSlotBytes : 0)
+      << ",\"kv_slot_bytes\":" << resources.kvTier.kvSlotBytes
+      << ",\"last_hour_written_bytes\":" << resources.kvTier.lastHourWrittenBytes
+      << ",\"write_window\":{\"start_epoch_s\":" << resources.kvTier.windowStartEpochSeconds
+      << ",\"written_bytes\":" << resources.kvTier.lastHourWrittenBytes
+      << ",\"restored\":" << (resources.kvTier.windowRestored ? "true" : "false")
+      << ",\"restored_bytes\":" << resources.kvTier.windowRestoredBytes
+      << ",\"file\":" << json::quote(resources.kvTier.windowPath) << "}"
+      << ",\"writes_by_source\":{\"checkpoint\":{\"states\":" << state.publicationOffloads
+      << ",\"state_bytes\":" << state.publicationOffloadBytes << ",\"kv_pages\":0,\"kv_bytes\":0}"
+      << ",\"eviction\":{\"states\":" << state.reclaimOffloads
+      << ",\"state_bytes\":" << state.reclaimOffloadBytes
+      << ",\"kv_pages\":" << resources.kvTier.demotions
+      << ",\"kv_bytes\":" << resources.kvTier.demotions * resources.kvTier.kvSlotBytes << "}"
+      << ",\"write_behind\":{\"states\":" << state.persistOffloads
+      << ",\"state_bytes\":" << state.persistOffloadBytes
+      << ",\"kv_pages\":" << resources.kvTier.copies
+      << ",\"kv_bytes\":" << resources.kvTier.copies * resources.kvTier.kvSlotBytes << "}"
+      << ",\"suspend\":{\"states\":0,\"state_bytes\":0,\"kv_pages\":0,\"kv_bytes\":0}}"
+      << ",\"write_skips\":{\"write_behind_refused\":" << core.writeBehind.refused
+      << ",\"write_behind_unneeded\":" << core.writeBehind.unneeded
+      << ",\"kv_demotions_refused\":" << resources.kvTier.demotionsRefused
+      << ",\"state_offload_failures\":" << state.offloadFailures
+      << ",\"decode_states_skipped\":" << core.decodeStatesSkipped
+      << ",\"prefill_checkpoints_skipped\":" << core.prefillCheckpointsSkipped
+      << ",\"write_behind_deferrals\":" << core.writeBehind.deferrals << "}"
+      << ",\"write_behind_hourly_bytes\":" << core.writeBehind.hourlyBytes
+      << ",\"write_behind_hourly_source\":"
+      << (std::getenv("JUSTFIT_TEST_WRITE_BEHIND_HOURLY_BYTES") ? "\"env JUSTFIT_TEST_WRITE_BEHIND_HOURLY_BYTES\""
+                                                                 : "\"default WriteBehind::kHourlyBytes\"")
+      << ",\"write_behind_limited\":" << (core.writeBehind.limited ? "true" : "false")
+      << ",\"lane_idle_holdoff_ms\":" << model::kInklingIdleHoldOffNs / 1'000'000
+      << ",\"writes_started_while_lane_busy\":{\"state\":" << model::inklingStateIo().writesStartedWhileBusy.load()
+      << ",\"kv_persist\":" << resources.kvTier.kvPersistStartedWhileBusy
+      << ",\"kv_eviction\":" << resources.kvTier.kvEvictionStartedWhileBusy << "}"
+      << ",\"writes_landed_while_lane_busy\":{\"state\":" << model::inklingStateIo().writesLandedWhileBusy.load()
+      << ",\"kv_copies_observed\":" << resources.kvTier.kvCopiesLandedWhileBusy << "}"
+      << ",\"inkling_state_io\":{\"writes\":" << model::inklingStateIo().writes.load()
+      << ",\"write_failures\":" << model::inklingStateIo().writeFailures.load()
+      << ",\"written_bytes\":" << model::inklingStateIo().writtenBytes.load()
+      << ",\"reads\":" << model::inklingStateIo().reads.load()
+      << ",\"read_failures\":" << model::inklingStateIo().readFailures.load()
+      << ",\"verify_failures\":" << model::inklingStateIo().verifyFailures.load()
+      << ",\"read_bytes\":" << model::inklingStateIo().readBytes.load()
+      << ",\"adopted\":" << model::inklingStateIo().adopted.load()
+      << ",\"adopt_rejected\":" << model::inklingStateIo().adoptRejected.load()
+      << ",\"last_hash_us\":" << model::inklingStateIo().lastHashMicros.load()
+      << ",\"last_write_us\":" << model::inklingStateIo().lastWriteMicros.load()
+      << ",\"last_read_us\":" << model::inklingStateIo().lastReadMicros.load()
+      << ",\"last_verify_us\":" << model::inklingStateIo().lastVerifyMicros.load()
+      << ",\"skip_hourly\":" << model::inklingStateIo().skipHourly.load()
+      << ",\"skip_low_disk\":" << model::inklingStateIo().skipLowDisk.load()
+      << ",\"host_states\":" << model::inklingHostStates().load()
+      << ",\"host_state_cap\":" << model::inklingHostStateCap()
+      << ",\"host_cap_refusals\":" << model::inklingStateIo().hostCapRefusals.load()
+      << ",\"host_states_peak\":" << model::inklingStateIo().hostStatesPeak.load()
+      << ",\"host_states_peak_after_trim\":" << model::inklingStateIo().hostStatesPeakAfterTrim.load()
+      << ",\"host_cap_overshoot_episodes\":" << model::inklingStateIo().hostCapOvershootEpisodes.load()
+      << ",\"host_ram_trimmed\":" << model::inklingStateIo().hostRamTrimmed.load()
+      << ",\"hourly_bytes\":" << model::inklingHourlyBytes()
+      << ",\"min_free_bytes\":" << model::inklingMinFreeBytes() << "}"
+      << ",\"completed_requests\":" << core.completed
+      << ",\"written_bytes_per_completed_request\":"
+      << (core.completed ? double(resources.kvTier.writtenBytes) / double(core.completed) : 0.0)
+      << ",\"committed_tokens\":" << (metrics.prefillInputTokens + metrics.decodeOutputTokens)
+      << ",\"written_bytes_per_committed_token\":"
+      << ((metrics.prefillInputTokens + metrics.decodeOutputTokens)
+              ? double(resources.kvTier.writtenBytes) /
+                    double(metrics.prefillInputTokens + metrics.decodeOutputTokens)
+              : 0.0)
       << ",\"taken_back\":{\"states\":" << resources.adoption.states
       << ",\"kv_blocks\":" << resources.adoption.blocks
       << ",\"bytes\":" << resources.adoption.bytes

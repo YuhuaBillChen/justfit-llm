@@ -28,9 +28,27 @@ fn memory_tier(root: &Path,node: &str) -> Result<Value> {
     preset.get("memory_16").filter(|tier|tier.is_object()).cloned().ok_or_else(||format!("{node} has no 16 GB preset").into())
 }
 
-fn preset(root: &Path,node: &str,small: bool,model: &Path,port:u16,state: &Path,frontend: &Path,profile: Option<&Path>) -> Result<Value> {
+/// A node preset's `inkling` tier: Inkling 2 Mini's own environment, server
+/// arguments and served names, used in place of the Qwen ones.
+fn inkling_tier(root: &Path,node: &str) -> Result<Value> {
+    let preset:Value=serde_json::from_slice(&std::fs::read(root.join(format!("config/nodes/{node}.json")))?)?;
+    preset.get("inkling").filter(|tier|tier.is_object()).cloned().ok_or_else(||format!("{node} has no Inkling 2 Mini preset").into())
+}
+/// The model `justfit serve` uses without --model: the preset's `default_model`
+/// ("inkling" selects Inkling 2 Mini), else the Qwen checkpoint.
+fn default_model(root: &Path,node: &str) -> Result<&'static str> {
+    let preset:Value=serde_json::from_slice(&std::fs::read(root.join(format!("config/nodes/{node}.json")))?)?;
+    Ok(if preset.get("default_model").and_then(Value::as_str)==Some("inkling") {crate::model_install::INKLING_MODEL} else {crate::model_install::DEFAULT_MODEL})
+}
+
+fn preset(root: &Path,node: &str,small: bool,inkling: bool,model: &Path,port:u16,state: &Path,frontend: &Path,profile: Option<&Path>) -> Result<Value> {
     let mut preset:Value=serde_json::from_slice(&std::fs::read(root.join(format!("config/nodes/{node}.json")))?)?;
     if preset["schema"]!=2 || preset["node"]!=node {return Err("invalid node preset schema or identity".into());}
+    if inkling {
+        if small {return Err("Inkling 2 Mini needs a 24 GB Mac; the 16 GB preset serves Bonsai 2".into());}
+        let tier=inkling_tier(root,node)?;
+        for key in ["environment","server_arguments","served_model_names"] {preset[key]=tier.get(key).cloned().ok_or_else(||format!("Inkling preset missing {key}"))?;}
+    }
     if small {
         let tier=memory_tier(root,node)?;
         for (key,value) in tier["environment"].as_object().ok_or("invalid 16 GB environment")? {preset["environment"][key]=value.clone();}
@@ -114,8 +132,10 @@ pub fn run(args: &[String]) -> Result<()> {
     if !["m4","m5","m6","m6-16"].contains(&node) {return Err("node must be m4, m5, m6 or m6-16".into());}
     let (node,small)=preset_node(node);
     // On a first start the workspace does not exist yet: read the preset from the installed payload.
-    let small_model=if small {let preset_root=if root.exists(){root.clone()}else{crate::cli::payload_root()?};Some(memory_tier(&preset_root,node)?["model"].as_str().ok_or("invalid 16 GB model")?.to_string())} else {None};
-    let model_spec=flags.get("--model").copied().or(small_model.as_deref()).unwrap_or(crate::model_install::DEFAULT_MODEL);
+    let preset_root=if root.exists(){root.clone()}else{crate::cli::payload_root()?};
+    let small_model=if small {Some(memory_tier(&preset_root,node)?["model"].as_str().ok_or("invalid 16 GB model")?.to_string())} else {None};
+    // `--model inkling` names Inkling 2 Mini; without --model the preset's default applies.
+    let model_spec=match flags.get("--model").copied() {Some("inkling")=>crate::model_install::INKLING_MODEL,Some(spec)=>spec,None=>match small_model.as_deref() {Some(spec)=>spec,None=>default_model(&preset_root,node)?}};
     let revision=flags.get("--revision").copied();
     if revision.is_some_and(|value|!crate::model_install::safe_path(value)){return Err("invalid model revision".into());}
     let jobs:usize=flags.get("--jobs").copied().unwrap_or("4").parse().map_err(|_|"--jobs must be positive")?;
@@ -143,7 +163,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let automatic=root.join("local-state/ane").join(node).join("qualified/tiered.json");
     let mut profile=if no_ane {None}else if let Some(path)=flags.get("--vision-profile") {Some(absolute(path)?)}else{automatic.is_file().then_some(automatic)};
     let frontend=std::env::current_exe()?;
-    if dry {let model=absolute(model_spec)?;let mut plan=preset(&root,node,small,&model,port,&state,&frontend,profile.as_deref())?;if language_only{plan["config"]["vision"]=Value::Null;}options.apply(&mut plan,true)?;println!("{}",serde_json::to_string_pretty(&plan)?);return Ok(());}
+    if dry {let model=absolute(model_spec)?;let inkling=model_spec==crate::model_install::INKLING_MODEL;if inkling{profile=None;}let mut plan=preset(&root,node,small,inkling,&model,port,&state,&frontend,profile.as_deref())?;if language_only{plan["config"]["vision"]=Value::Null;}else if inkling{for (key,value) in inkling_tier(&root,node)?["vision_environment"].as_object().ok_or("Inkling preset missing vision_environment")?{plan["environment"][key]=value.clone();}}options.apply(&mut plan,true)?;println!("{}",serde_json::to_string_pretty(&plan)?);return Ok(());}
     crate::cli_platform::require_mac()?;
     if let Some(path)=bundle {crate::runtime_bundle::install(&root,&absolute(path)?,pin.unwrap())?;}
     if let Some(url)=manifest {crate::runtime_bundle::fetch_and_install(&root,url,pin.unwrap())?;}
@@ -184,20 +204,28 @@ pub fn run(args: &[String]) -> Result<()> {
     let media_enabled=!language_only&&if model.join("model.json").is_file(){crate::source_mlx::read_json(&model.join("model.json"))?["vision_format"]!="none"}else{true};
     if !media_enabled{if ane_requested||flags.contains_key("--vision-profile"){return Err("text-only model cannot load ANE vision assets or profile".into());}profile=None;}
 
-    for name in ["target","draft","tokenizer"] {if !model.join(name).is_dir() {return Err(format!("model directory must contain {name}/").into());}}
+    let target_only=model.join("model.json").is_file()&&crate::source_mlx::read_json(&model.join("model.json"))?["family"]=="Inkling-2-Mini";
+    let inkling=target_only;
+    // Inkling's vision runs on the GPU: no packed or precompiled ANE vision assets.
+    if inkling {if ane_requested||flags.contains_key("--vision-profile"){return Err("Inkling 2 Mini has no ANE vision assets".into());}profile=None;}
+    for name in ["target","draft","tokenizer"] {if name=="draft"&&target_only{continue;} if !model.join(name).is_dir() {return Err(format!("model directory must contain {name}/").into());}}
     let native_vision=media_enabled&&(model.join("vision/model.bin").is_file()||model.join("model.json").is_file());
     if !native_vision {
         if ane_requested||flags.contains_key("--vision-profile"){return Err("this source model does not support packed ANE vision assets".into());}
         profile=None;
     }
-    let delivery=if native_vision&&!no_ane&&!ane_requested&&profile.is_none() {
+    let delivery=if native_vision&&!inkling&&!no_ane&&!ane_requested&&profile.is_none() {
         crate::ane_distribution::discover(&root,node,&model,ane_compile)?
     }else{None};
     if delivery.is_some(){profile=None;}
-    if native_vision&&(ane_requested||(!no_ane&&profile.is_none()&&delivery.is_none())){
+    if native_vision&&!inkling&&(ane_requested||(!no_ane&&profile.is_none()&&delivery.is_none())){
         if let Some(prepared)=crate::ane_bundle::install_options(&root,node,&model,&ane_bundles,&ane_pins,ane_manifest,ane_manifest_pin)?{profile=Some(prepared);}
     }
-    let mut plan=preset(&root,node,small,&model,port,&state,&frontend,profile.as_deref())?;
+    let mut plan=preset(&root,node,small,inkling,&model,port,&state,&frontend,profile.as_deref())?;
+    if inkling&&media_enabled {
+        let tier=inkling_tier(&root,node)?;
+        for (key,value) in tier["vision_environment"].as_object().ok_or("Inkling preset missing vision_environment")? {plan["environment"][key]=value.clone();}
+    }
     if let Some(delivery)=delivery{
         let worker=root.join("source/build/JustFitVision.app/Contents/MacOS/justfit-ane-worker");
         if !worker.is_file(){return Err("native ANE worker missing from runtime".into());}
@@ -218,6 +246,14 @@ pub fn run(args: &[String]) -> Result<()> {
         plan["config"]["served_model_names"]=json!([]);
         if plan["config"]["model"]==crate::model_install::DEFAULT_MODEL {plan["config"]["model"]=json!(gguf_name(source));}
     }
+    if inkling {
+        // Inkling answers as its preset's served names; a Hub spec is accepted as an alias.
+        let tier=inkling_tier(&root,node)?;
+        let mut names=tier["served_model_names"].as_array().cloned().unwrap_or_default();
+        let primary=names.first().cloned().ok_or("Inkling preset names no served model")?;
+        if !model_spec.starts_with(['/', '.', '~'])&&model_spec!="inkling"&&!names.contains(&json!(model_spec)) {names.push(json!(model_spec));}
+        plan["config"]["model"]=primary;plan["config"]["served_model_names"]=json!(names);
+    }
     options.apply(&mut plan,false)?;
     for name in ["cache","ane-meter"] {std::fs::create_dir_all(state.join(name))?;}
     for (name,_) in std::env::vars_os() {
@@ -236,5 +272,29 @@ mod tests {
     fn gguf_models_report_their_own_name() {
         assert_eq!(super::gguf_name("/models/Ternary-Bonsai-2-27B-PTQ1_0.gguf"),"Ternary-Bonsai-2-27B-PTQ1_0");
         assert_eq!(super::gguf_name("prism-ml/Ternary-Bonsai-2-27B-gguf:PTQ1_0"),"prism-ml/Ternary-Bonsai-2-27B-gguf:PTQ1_0");
+    }
+    /// The shipped presets: Inkling replaces the Qwen environment, arguments and
+    /// names and is the 24 GB default; the 16 GB tier keeps Bonsai 2.
+    #[test]
+    fn inkling_tier_replaces_the_qwen_preset_and_is_the_24gb_default() {
+        use std::path::Path;
+        let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (model,state,frontend)=(Path::new("/m"),Path::new("/s"),Path::new("/f"));
+        for node in ["m4","m5","m6"] {
+            assert_eq!(super::default_model(&root,node).unwrap(),crate::model_install::INKLING_MODEL);
+            let qwen=super::preset(&root,node,false,false,model,8000,state,frontend,None).unwrap();
+            let inkling=super::preset(&root,node,false,true,model,8000,state,frontend,None).unwrap();
+            let env=inkling["environment"].as_object().unwrap();
+            assert!(env.contains_key("INKLING_DFLASH_TREE")&&env.contains_key("INKLING_Q4_LMHEAD"),"{node}");
+            assert!(!env.contains_key("JUSTFIT_COMPACT_GDN")&&!env.contains_key("INKLING_IMAGE_ENCODER"),"{node}");
+            assert!(qwen["environment"].as_object().unwrap().keys().all(|k|!k.starts_with("INKLING_")),"{node}");
+            assert_eq!(inkling["config"]["model"],"Inkling-2-Mini");
+            assert_eq!(inkling["config"]["served_model_names"],serde_json::json!(["Inkling-2-Mini"]));
+            let native=inkling["config"]["native"].as_array().unwrap();
+            assert_eq!(native[3],"auto","{node}: Inkling serves its full context by default");
+            assert_eq!(native[4],"23084400640");assert!(native.windows(2).any(|w|w[0]=="--ane"&&w[1]=="off"));
+            assert!(native.windows(2).any(|w|w[0]=="--kv-format"&&w[1]=="tq4"));
+            assert!(super::preset(&root,node,true,true,model,8000,state,frontend,None).is_err());
+        }
     }
 }

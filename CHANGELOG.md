@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.8.0
+
+- Inkling 2 Mini is the default model on Macs with 24 GB or more: the IQ4_NL GGUF from
+  the Hub with the DFlash2 draft by default (DSpark with
+  `--draft-model thinkingmachines/Inkling-2-Mini` as the fallback) and vision.
+  `--model mlx-community/Qwen3.8-27B-4bit` serves Qwen3.8-27B as in 2.7;
+  the 16 GB preset keeps Bonsai 2.
+- Default context: 491,505 tokens (about half a million) on Macs with 24 GB or more;
+  on a 24 GB Mac, see the README for keeping the full context within what
+  macOS lets a process wire (display asleep, Apple Intelligence off).
+- Draft trees for Inkling: several requests verified in one batch, sampled
+  requests and JSON-schema constrained output.
+- `thinking_budget` caps Inkling's thinking; an explicit `0` answers without
+  thinking. Thinking never reaches the answer text on any API.
+- First download is about 20.6 GB (model, draft and vision tower).
+- Fixes: a first start from the Hub that stopped with "invalid resolved model
+  record"; `--offline` after installing Inkling; the tokenizer derived from the GGUF now matches Inkling's own
+  tokenizer.json.
+- See [the release notes](.github/release-notes-2.8.0.md) for measurements and
+  known limits.
+
 ## 2.7.0
 
 - 16 GB Macs: `--node m6-16` serves Bonsai 2 (`prism-ml/Ternary-Bonsai-2-27B-gguf`,

@@ -6,7 +6,25 @@ use std::{collections::VecDeque, path::PathBuf, sync::{Arc, Mutex}};
 use tokio::sync::Semaphore;
 use toktrie_hf_tokenizers::ByteTokenizer;
 
-const WORDS: usize = 7760;
+/// The model's token ids a grammar needs: mask width, end tokens, and for
+/// Inkling 2 its message markers (model, text, thinking, end_message, invoke).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Profile { vocab: u32, eos: [u32; 2], inkling: Option<[u32; 5]> }
+impl Profile {
+    const QWEN: Profile = Profile { vocab: 248320, eos: [248044, 248046], inkling: None };
+    pub fn words(&self) -> usize { self.vocab.div_ceil(32) as usize }
+    fn load(tokenizer: &std::path::Path) -> Result<Profile> {
+        let config = tokenizer.with_file_name("tokenizer_config.json");
+        let family = std::fs::read(&config).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|config| config["justfit_family"].as_str().map(str::to_string));
+        if family.as_deref() != Some("inkling") { return Ok(Profile::QWEN); }
+        let tokens = tokenizers::Tokenizer::from_file(tokenizer).map_err(|_| bad("grammar tokenizer could not be loaded"))?;
+        let id = |t: &str| tokens.token_to_id(t).ok_or_else(|| bad(format!("grammar tokenizer has no {t}")));
+        let end = id("<|content_model_end_sampling|>")?;
+        Ok(Profile { vocab: tokens.get_vocab_size(true) as u32, eos: [end, end],
+            inkling: Some([id("<|message_model|>")?, id("<|content_text|>")?, id("<|content_thinking|>")?, id("<|end_message|>")?, id("<|content_invoke_tool_json|>")?]) })
+    }
+}
 const SOURCE_BUDGET: usize = 8 * 1024 * 1024;
 // LLGuidance expands a multipleOf into a state per residue (999983 compiles in
 // seconds into hundreds of MiB), so larger divisors are checked on the
@@ -54,17 +72,21 @@ fn grammar_bounds(schema: &mut Value) {
     visit(schema, &mut 0, &mut |index, _| keep[index]);
 }
 pub type Shared = Arc<Mutex<Session>>;
+/// JSON whitespace the grammar admits. Inkling answers right after its
+/// content marker and, given room, stalls in whitespace runs (tabs before a
+/// forced `{`): one space, or a newline and indentation.
+fn whitespace(inkling:bool)->&'static str {if inkling {"( ?|\\n {0,16})"} else {"[ \\t\\n\\r]{0,64}"}}
 struct Template { key: String, matcher: Matcher }
-struct Compiler { factory: Option<ParserFactory>, cache: VecDeque<Template>, bytes: usize, hits:u64, misses:u64 }
+struct Compiler { factory: Option<ParserFactory>, profile: Option<Profile>, cache: VecDeque<Template>, bytes: usize, hits:u64, misses:u64 }
 impl Compiler {
     fn get(&mut self,key:&str,validator:Arc<jsonschema::Validator>)->Option<Shared>{
         let index=self.cache.iter().position(|template|template.key==key)?;
         let template=self.cache.remove(index).unwrap();
-        let session=Session{matcher:template.matcher.deep_clone(),validator,last_mask:0};
+        let session=Session{matcher:template.matcher.deep_clone(),validator,last_mask:0,profile:self.profile.unwrap()};
         self.cache.push_back(template);self.hits+=1;Some(Arc::new(Mutex::new(session)))
     }
     fn keep(&mut self,key:String,matcher:Matcher,validator:Arc<jsonschema::Validator>)->Shared{
-        let session=Session{matcher:matcher.deep_clone(),validator:validator.clone(),last_mask:0};self.misses+=1;
+        let session=Session{matcher:matcher.deep_clone(),validator:validator.clone(),last_mask:0,profile:self.profile.unwrap()};self.misses+=1;
         if key.len()<=SOURCE_BUDGET{
             while self.cache.len()>=32||self.bytes+key.len()>SOURCE_BUDGET{if let Some(old)=self.cache.pop_front(){self.bytes-=old.key.len();}else{break}}
             self.bytes+=key.len();self.cache.push_back(Template{key,matcher});
@@ -73,7 +95,7 @@ impl Compiler {
     }
 }
 pub struct Factory { tokenizer: PathBuf, compiler: Mutex<Compiler>, slots: Arc<Semaphore> }
-pub struct Session { matcher: Matcher, pub validator: Arc<jsonschema::Validator>, last_mask: u64 }
+pub struct Session { matcher: Matcher, pub validator: Arc<jsonschema::Validator>, last_mask: u64, profile: Profile }
 
 pub(crate) fn schema_children(value: &mut Value, visit: &mut impl FnMut(&mut Value) -> Result<()>) -> Result<()> {
     visit(value)?;
@@ -140,12 +162,14 @@ pub fn response_schema(body: &Value) -> Result<Option<Value>> {
 }
 
 impl Factory {
-    pub fn new(tokenizer: PathBuf) -> Self { Self { tokenizer,compiler:Mutex::new(Compiler{factory:None,cache:VecDeque::new(),bytes:0,hits:0,misses:0}),slots:Arc::new(Semaphore::new(4)) } }
+    pub fn new(tokenizer: PathBuf) -> Self { Self { tokenizer,compiler:Mutex::new(Compiler{factory:None,profile:None,cache:VecDeque::new(),bytes:0,hits:0,misses:0}),slots:Arc::new(Semaphore::new(4)) } }
     pub fn snapshot(&self)->Value{let compiler=self.compiler.lock().unwrap();json!({"entries":compiler.cache.len(),"capacity":32,"source_bytes":compiler.bytes,"source_budget_bytes":SOURCE_BUDGET,"hits":compiler.hits,"misses":compiler.misses})}
     fn initialize(&self,compiler:&mut Compiler)->Result<()>{
         if compiler.factory.is_none() {
+            let profile=Profile::load(&self.tokenizer)?;
             let mut tokenizer=ByteTokenizer::from_file(&self.tokenizer).map_err(|_|bad("grammar tokenizer could not be loaded"))?;
-            tokenizer.set_eos_tokens(&[248044,248046]);let env=tokenizer.into_tok_env(Some(248320)).map_err(|_|bad("invalid grammar tokenizer"))?;
+            tokenizer.set_eos_tokens(&profile.eos);let env=tokenizer.into_tok_env(Some(profile.vocab as usize)).map_err(|_|bad("invalid grammar tokenizer"))?;
+            compiler.profile=Some(profile);
             let mut factory=ParserFactory::new_simple(&env).map_err(|_|bad("grammar compiler initialization failed"))?;factory.quiet();compiler.factory=Some(factory);
         }Ok(())
     }
@@ -160,6 +184,7 @@ impl Factory {
             let _permit=permit;
             let mut compiler=this.compiler.lock().map_err(|_|bad("grammar compiler unavailable"))?;
             this.initialize(&mut compiler)?;
+            let inkling=compiler.profile.and_then(|p|p.inkling);
             let factory=compiler.factory.as_ref().unwrap();
             let mut compatible=|mut schema:Value|->Result<Value>{
                 schema_children(&mut schema,&mut |value| {
@@ -167,9 +192,9 @@ impl Factory {
                 })?;
                 grammar_bounds(&mut schema);
                 if schema==true{schema=json!({});}
-                if let Some(map)=schema.as_object_mut(){map.insert("x-guidance".into(),json!({"lenient":true,"whitespace_pattern":"[ \\t\\n\\r]{0,64}"}));}Ok(schema)
+                if let Some(map)=schema.as_object_mut(){map.insert("x-guidance".into(),json!({"lenient":true,"whitespace_pattern":whitespace(inkling.is_some())}));}Ok(schema)
             };
-            let grammar=crate::tool_grammar::build(&policy,thinking,schema.as_ref(),&mut compatible)?;
+            let grammar=match inkling {Some(ids)=>crate::tool_grammar::build_inkling(&policy,thinking,schema.as_ref(),&mut compatible,ids)?,None=>crate::tool_grammar::build(&policy,thinking,schema.as_ref(),&mut compatible)?};
             if grammar.to_string().len()>16*1024*1024{return Err(bad("tool parameter schemas are too complex"));}
             let key=grammar.to_string();
             let validator=Arc::new(jsonschema::validator_for(&json!(true)).map_err(|_|bad("validator initialization failed"))?);
@@ -195,9 +220,15 @@ impl Factory {
             Ok(())
         })?;
         grammar_bounds(&mut compatible);if compatible==true {compatible=json!({});}
-        if let Some(object)=compatible.as_object_mut(){object.insert("x-guidance".into(),json!({"lenient":true,"whitespace_pattern":"[ \\t\\n\\r]{0,64}"}));}
-        let thinking_rules=if thinking {"think: TEXT <[248069]>\nTEXT: /(?s:.*)/ & ~/(?s:.*)<\\/think>(?s:.*)/\n"} else {""};
-        let grammar=format!("%llguidance {{}}\nstart: {}WS %json {}\n{}WS: /[ \\t\\n\\r]{{0,64}}/\n",if thinking{"think "}else{""},compatible,thinking_rules);
+        if let Some(object)=compatible.as_object_mut(){object.insert("x-guidance".into(),json!({"lenient":true,"whitespace_pattern":whitespace(compiler.profile.unwrap().inkling.is_some())}));}
+        let grammar=if let Some([model,text,think,end,_])=compiler.profile.unwrap().inkling {
+            // Inkling 2: an optional thinking message, then the answer message.
+            let thinking_rules=if thinking {format!("think: <[{model}]> <[{think}]> TEXT <[{end}]>\nTEXT: /(?s:.*)/\n")} else {String::new()};
+            format!("%llguidance {{}}\nstart: {}<[{model}]> <[{text}]> %json {} <[{end}]>\n{}",if thinking{"think? "}else{""},compatible,thinking_rules)
+        } else {
+            let thinking_rules=if thinking {"think: TEXT <[248069]>\nTEXT: /(?s:.*)/ & ~/(?s:.*)<\\/think>(?s:.*)/\n"} else {""};
+            format!("%llguidance {{}}\nstart: {}WS %json {}\n{}WS: /[ \\t\\n\\r]{{0,64}}/\n",if thinking{"think "}else{""},compatible,thinking_rules)
+        };
         // Full validation belongs to this request's original schema. Multiple
         // schemas can share the same lenient compiled grammar and token masks.
         // Network/file resolution is compiled out of this dependency.
@@ -211,11 +242,13 @@ impl Factory {
 impl Session {
     #[cfg(test)]
     fn clone_for_test(&self) -> Session {
-        Session { matcher: self.matcher.deep_clone(), validator: self.validator.clone(), last_mask: self.last_mask }
+        Session { matcher: self.matcher.deep_clone(), validator: self.validator.clone(), last_mask: self.last_mask, profile: self.profile }
     }
+    /// Mask words per token row.
+    pub fn words(&self) -> usize { self.profile.words() }
     pub fn commit(&mut self, tokens: &[u32]) -> Result<()> {
-        if tokens.iter().any(|t|*t>=248320) { return Err(bad("generated token is out of range")); }
-        let stopped_eos=tokens.len()==1 && [248044,248046].contains(&tokens[0]) && !self.matcher.is_error() && self.matcher.is_stopped() && self.matcher.is_accepting().unwrap_or(false);
+        if tokens.iter().any(|t|*t>=self.profile.vocab) { return Err(bad("generated token is out of range")); }
+        let stopped_eos=tokens.len()==1 && self.profile.eos.contains(&tokens[0]) && !self.matcher.is_error() && self.matcher.is_stopped() && self.matcher.is_accepting().unwrap_or(false);
         if !stopped_eos {self.matcher.consume_tokens(tokens).map_err(|_|ApiError(502,"output grammar rejected generated tokens".into(),"constraint_error".into()))?;}
         Ok(())
     }
@@ -229,10 +262,11 @@ impl Session {
             return Err(bad("invalid tree mask request"));
         }
         self.last_mask=mask_id;
+        let (profile,words)=(self.profile,self.profile.words());
         let mask=|state:&mut Matcher|->Result<Vec<u32>>{
-            let mask=state.compute_mask_or_eos().map_err(|_|bad("output grammar has no valid token"))?;let words=mask.as_slice();
-            if words.len()<WORDS || words[WORDS..].iter().any(|w|*w!=0) || !words[..WORDS].iter().any(|w|*w!=0) {return Err(bad("invalid vocabulary mask"));}
-            Ok(words[..WORDS].to_vec())
+            let mask=state.compute_mask_or_eos().map_err(|_|bad("output grammar has no valid token"))?;let row=mask.as_slice();
+            if row.len()<words || row[words..].iter().any(|w|*w!=0) || !row[..words].iter().any(|w|*w!=0) {return Err(bad("invalid vocabulary mask"));}
+            Ok(row[..words].to_vec())
         };
         let mut before=self.matcher.deep_clone();
         let mut rows:Vec<Vec<u32>>=vec![mask(&mut before)?];
@@ -241,9 +275,9 @@ impl Session {
         for (row,&token) in tokens.iter().enumerate() {
             let parent=if row==0 {Some(self.matcher.deep_clone())} else {states[parents[row] as usize].as_ref().map(|s|s.deep_clone())};
             let state=parent.and_then(|mut state|{
-                let stopped_eos=[248044,248046].contains(&token)&&!state.is_error()&&state.is_stopped()&&state.is_accepting().unwrap_or(false);
+                let stopped_eos=profile.eos.contains(&token)&&!state.is_error()&&state.is_stopped()&&state.is_accepting().unwrap_or(false);
                 if stopped_eos {return Some(state);}
-                (token<248320 && state.validate_tokens(&[token]).ok()==Some(1) && state.consume_token(token).is_ok()).then_some(state)
+                (token<profile.vocab && state.validate_tokens(&[token]).ok()==Some(1) && state.consume_token(token).is_ok()).then_some(state)
             });
             let words=match state.as_ref() {
                 Some(_)=>mask(&mut state.as_ref().unwrap().deep_clone())?,
@@ -256,14 +290,15 @@ impl Session {
     }
     pub fn masks(&mut self, request_id:u64, mask_id:u64, simulation:&[u32]) -> Result<Vec<u8>> {
         if mask_id==0 || mask_id<=self.last_mask || simulation.len()>=9 {return Err(bad("invalid mask request"));}self.last_mask=mask_id;
-        let in_range=simulation.iter().position(|t|*t>=248320).unwrap_or(simulation.len());
+        let (profile,words)=(self.profile,self.profile.words());
+        let in_range=simulation.iter().position(|t|*t>=profile.vocab).unwrap_or(simulation.len());
         let valid=self.matcher.validate_tokens(&simulation[..in_range]).map_err(|_|bad("invalid speculative mask state"))?;
-        let mut trial=self.matcher.deep_clone();let mut rows=Vec::with_capacity((simulation.len()+1)*WORDS);let mut last=Vec::new();
+        let mut trial=self.matcher.deep_clone();let mut rows=Vec::with_capacity((simulation.len()+1)*words);let mut last=Vec::new();
         for step in 0..=valid {
-            if step>0 {let token=simulation[step-1];let stopped_eos=[248044,248046].contains(&token)&&!trial.is_error()&&trial.is_stopped()&&trial.is_accepting().unwrap_or(false);if !stopped_eos {trial.consume_token(token).map_err(|_|bad("invalid speculative token"))?;}}
-            let mask=trial.compute_mask_or_eos().map_err(|_|bad("output grammar has no valid token"))?;let words=mask.as_slice();
-            if words.len()<WORDS || words[WORDS..].iter().any(|w|*w!=0) || !words[..WORDS].iter().any(|w|*w!=0) {return Err(bad("invalid vocabulary mask"));}
-            last=words[..WORDS].to_vec();rows.extend_from_slice(&last);
+            if step>0 {let token=simulation[step-1];let stopped_eos=profile.eos.contains(&token)&&!trial.is_error()&&trial.is_stopped()&&trial.is_accepting().unwrap_or(false);if !stopped_eos {trial.consume_token(token).map_err(|_|bad("invalid speculative token"))?;}}
+            let mask=trial.compute_mask_or_eos().map_err(|_|bad("output grammar has no valid token"))?;let row=mask.as_slice();
+            if row.len()<words || row[words..].iter().any(|w|*w!=0) || !row[..words].iter().any(|w|*w!=0) {return Err(bad("invalid vocabulary mask"));}
+            last=row[..words].to_vec();rows.extend_from_slice(&last);
         }
         for _ in valid..simulation.len(){rows.extend_from_slice(&last);}
         let mut bytes=request_id.to_le_bytes().to_vec();bytes.extend(mask_id.to_le_bytes());bytes.extend((rows.len() as u32).to_le_bytes());for word in rows{bytes.extend(word.to_le_bytes());}Ok(bytes)
@@ -373,7 +408,7 @@ mod tests {
         tokens.push(other[1]); tree_parents.push(0);
         let mut c = session.clone_for_test();
         let tree = payload(c.masks_tree(7, 1, &tokens, &tree_parents).unwrap());
-        let rows = |bytes: &[u8]| -> Vec<Vec<u8>> { bytes[4..].chunks(WORDS * 4).map(|r| r.to_vec()).collect() };
+        let rows = |bytes: &[u8]| -> Vec<Vec<u8>> { bytes[4..].chunks(7760 * 4).map(|r| r.to_vec()).collect() };
         let tree_rows = rows(&tree);
         assert_eq!(tree_rows.len(), tokens.len() + 1);
         // The refused row (its parent is row 1) takes row 1's mask.

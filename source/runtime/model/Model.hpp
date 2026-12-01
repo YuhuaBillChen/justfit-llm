@@ -45,9 +45,12 @@ enum RequestFlag : uint32_t {
   // limit. Only unconstrained generation can carry it.
   RequestIgnoreEndOfSequence = 1U << 0,
   RequestVisionEmbeddings = 1U << 2,
+  // Each image span carries its pixel height and width before padding, and
+  // its grid counts Inkling's 20-pixel patches (ImageSpan::patchPixels).
+  RequestInklingImages = 1U << 3,
 };
 
-inline constexpr uint32_t kRequestFlagBits = RequestIgnoreEndOfSequence | RequestVisionEmbeddings;
+inline constexpr uint32_t kRequestFlagBits = RequestIgnoreEndOfSequence | RequestVisionEmbeddings | RequestInklingImages;
 
 // A request's token selection, its fields in the native request frame's
 // order. The defaults are greedy selection with nothing changing the logits.
@@ -139,13 +142,18 @@ struct ImageSpan final {
   uint32_t gridWidth = 0;
   uint64_t digestLo = 0;
   uint64_t digestHi = 0;
+  // The patch side in pixels: Qwen's 16, or Inkling's 20 with the image's
+  // pixel extents before its padding to whole 2x2 patch blocks.
+  uint32_t patchPixels = ops::kImagePatchPixels;
+  uint32_t sourceHeight = 0;
+  uint32_t sourceWidth = 0;
 
   [[nodiscard]] uint32_t end() const noexcept { return offset + tokens; }
   [[nodiscard]] ops::ImageGrid grid() const noexcept {
     return {gridHeight, gridWidth};
   }
   [[nodiscard]] uint64_t pixelBytes() const noexcept {
-    return grid().pixelBytes();
+    return uint64_t{gridHeight} * patchPixels * gridWidth * patchPixels * ops::kImageChannels;
   }
   bool operator==(const ImageSpan &) const = default;
 };
@@ -161,8 +169,17 @@ imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
   uint64_t gridPixelBytes = 0;
   for (const ImageSpan &span : spans) {
     const ops::ImageGrid grid = span.grid();
-    if (!grid.valid() || grid.patches() > ops::kMaximumImagePatches)
+    const bool inkling = span.patchPixels == ops::kInklingImagePatchPixels;
+    if (!inkling && (span.patchPixels != ops::kImagePatchPixels || span.sourceHeight || span.sourceWidth))
+      return "image span geometry is not defined";
+    if (!grid.valid() || grid.patches() > (inkling ? ops::kMaximumInklingImagePatches : ops::kMaximumImagePatches))
       return "image grid must be even-sided and within the patch limit";
+    // An Inkling image fills its 40-pixel blocks but the last row and column.
+    constexpr uint32_t block = 2 * ops::kInklingImagePatchPixels;
+    if (inkling && (!span.sourceHeight || !span.sourceWidth ||
+                    (uint64_t{span.sourceHeight} + block - 1) / block * 2 != span.gridHeight ||
+                    (uint64_t{span.sourceWidth} + block - 1) / block * 2 != span.gridWidth))
+      return "Inkling image extents must fill its grid";
     if (span.tokens != grid.mergedTokens())
       return "image span tokens must equal the merged grid size";
     const uint64_t end = uint64_t{span.offset} + span.tokens;
@@ -171,7 +188,7 @@ imageSpansValidationError(std::span<const ImageSpan> spans, size_t promptTokens,
              "prompt";
     }
     previousEnd = end;
-    gridPixelBytes += embeddingWidth ? uint64_t(span.tokens) * embeddingWidth * 2 : grid.pixelBytes();
+    gridPixelBytes += embeddingWidth ? uint64_t(span.tokens) * embeddingWidth * 2 : span.pixelBytes();
   }
   if (pixelBytes != gridPixelBytes)
     return "image pixels do not match the image grids";
@@ -189,6 +206,9 @@ public:
   [[nodiscard]] virtual uint64_t bytes() const noexcept = 0;
   [[nodiscard]] virtual uint64_t residentBytes() const noexcept { return bytes(); }
   [[nodiscard]] virtual bool canOffload() const noexcept { return false; }
+  // A state that cannot be written now but may be soon (a model busy with
+  // requests): a persistent tier's write waits instead of giving it up.
+  [[nodiscard]] virtual bool offloadDeferred() const noexcept { return false; }
   // Starts writing this state to the disk tier and returns the ticket that
   // carries its disk copy. The caller may drop its source reference on return;
   // the ticket retains any buffers needed until IO completes.

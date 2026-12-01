@@ -58,6 +58,12 @@ struct EngineConfig final {
   // images.
   uint32_t maxImagePatches = ops::kMaximumImagePatches;
   uint32_t imageEmbeddingWidth = 0;
+  // The model is Inkling's: image requests carry RequestInklingImages.
+  bool inklingImages = false;
+  // Its tower can encode images. Until then an image request is refused at
+  // submission (a request error), never in the model's begin(), where any
+  // exception is an execution failure that stops the transport.
+  bool inklingImageEncoder = false;
   // Decode time owed for each unit of time a prefill runs while requests of
   // equal or higher priority decode. At 0.5 a stream keeps about a third of
   // its solo rate through a long prefill, which meanwhile takes 1.5x as long;

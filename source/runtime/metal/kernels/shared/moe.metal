@@ -560,7 +560,8 @@ template <class Source>
 inline void moe_table16_tile(Source source, device bfloat *table,
                              device float *sums, uint width, uint2 group,
                              uint simd_lane, uint simd_group) {
-  for (uint span = group.y * 4; span < group.y * 4 + 4; ++span) {
+  // width is a multiple of 64; the last group of four spans may be partial
+  for (uint span = group.y * 4; span < min(group.y * 4 + 4, width / 64); ++span) {
     const bfloat2 values = source(simd_group, span * 64 + 2 * simd_lane);
     gguf_sg::write_input(table + ulong(group.x) * width * 8,
                        sums + ulong(group.x) * table16_sums_per_tile(width),
@@ -719,4 +720,34 @@ kernel void moe_combine(
                                  dimension]);
   }
   output[ulong(row) * params.hidden_size + dimension] = bfloat(value);
+}
+
+// Vectorized moe_gather_rows_v4: bfloat4 (8B coalesced) + TG-cached routes.
+kernel void moe_gather_rows_v4(device const bfloat4 *input [[buffer(0)]],
+                               device const uint *grouped_routes [[buffer(1)]],
+                               device const MoeTileDescriptor *tiles [[buffer(2)]],
+                               device const uint *tile_count [[buffer(3)]],
+                               device bfloat4 *grouped_input [[buffer(4)]],
+                               constant MoeGatherParams &params [[buffer(5)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+  if (group.x >= *tile_count)
+    return;
+  const uint rows = moe_matmul_rows(tiles[group.x].rows, params.tile_rows);
+  const uint baseRow = group.x * params.tile_rows;
+  threadgroup uint tr[64];
+  if (tid < rows) {
+    const uint route = grouped_routes[baseRow + tid];
+    tr[tid] = (route == ~0u) ? ~0u : (route / params.routes_per_row);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint width4 = params.input_size >> 2;
+  const uint col4 = group.y * 256u + tid;
+  if (col4 >= width4)
+    return;
+  for (uint local = 0; local < rows; ++local) {
+    const uint srcRow = tr[local];
+    grouped_input[ulong(baseRow + local) * width4 + col4] =
+        srcRow == ~0u ? bfloat4(bfloat(0.0f)) : input[ulong(srcRow) * width4 + col4];
+  }
 }

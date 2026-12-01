@@ -67,6 +67,10 @@ struct DFlashDraftLayout final {
   uint32_t selectorRank = 0;
   uint32_t kvHeads = 0;
 
+  [[nodiscard]] constexpr uint32_t dynamicStorageWidth() const noexcept {
+    return (dynamicSize + kQ4StorageN - 1) / kQ4StorageN * kQ4StorageN;
+  }
+
   [[nodiscard]] constexpr DraftStateLayout stateLayout() const noexcept {
     return {layers, kvHeads, attentionHeadDimension};
   }
@@ -199,7 +203,8 @@ loadDFlashDraftWeights(metal::MetalBackend &backend, const DraftFiles &files,
 class DFlashDraft final {
 public:
   DFlashDraft(const DFlashDraftWeights &weights, metal::MetalBackend &backend,
-               const ops::ExecutionPlans &operators);
+               const ops::ExecutionPlans &operators, uint32_t logitStride = 0,
+               uint32_t validTokens = 0, float softcap = 0);
 
   void addContextPrefill(metal::CommandGraph &graph,
                          DFlashPrefillBuffers buffers, uint32_t rows,

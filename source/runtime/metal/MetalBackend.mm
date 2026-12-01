@@ -593,6 +593,7 @@ struct MetalBackend::Impl {
         uint64_t threadCount = 0;
         // The argument table entries its buffers take, one bit each.
         uint32_t bufferIndices = 0;
+        const BufferBinding *indirect = nullptr;
         __strong id<MTLComputePipelineState> pipeline = nil;
     };
 
@@ -758,6 +759,12 @@ struct MetalBackend::Impl {
                             << binding.index;
                     throw MetalBackendError(message.str());
                 }
+                if (dispatch.indirectBinding >= 0 && static_cast<uint32_t>(dispatch.indirectBinding) == binding.index) {
+                    if (binding.buffer.sizeBytes() < 16 || binding.buffer.impl_->offsetBytes % 4 != 0) {
+                        throw MetalBackendError("invalid GPU grid buffer");
+                    }
+                    item.indirect = &binding;
+                }
                 claim(binding.index);
                 item.bufferIndices |= uint32_t{1} << binding.index;
             }
@@ -767,6 +774,8 @@ struct MetalBackend::Impl {
                 }
                 claim(binding.index);
             }
+            if (dispatch.indirectBinding >= 0 && !item.indirect)
+                throw MetalBackendError("GPU grid buffer must be bound to the dispatch");
             bindings += dispatch.buffers.size();
             command.dispatches.push_back(item);
         }
@@ -905,8 +914,15 @@ struct MetalBackend::Impl {
                                length:binding.sizeBytes
                               atIndex:binding.index];
                 }
-                [encoder dispatchThreadgroups:item.groups
-                         threadsPerThreadgroup:item.threads];
+                if (item.indirect) {
+                    const auto &grid = *item.indirect->buffer.impl_;
+                    [encoder dispatchThreadgroupsWithIndirectBuffer:grid.allocation->buffer
+                                               indirectBufferOffset:grid.offsetBytes + sizeof(uint32_t)
+                                              threadsPerThreadgroup:item.threads];
+                } else {
+                    [encoder dispatchThreadgroups:item.groups
+                             threadsPerThreadgroup:item.threads];
+                }
             }
             encodeSteps(dispatches.size());
             if (encoder) [encoder endEncoding];

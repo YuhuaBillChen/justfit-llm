@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{io::Cursor, io::Read};
+use std::{io::Cursor, io::Read, sync::atomic::{AtomicU64, Ordering}};
 
 pub const MAX_PIXELS: usize = 4194304;
 pub struct Image {
@@ -15,6 +15,17 @@ pub struct Image {
     pub pixels: Vec<u8>,
     pub lo: u64,
     pub hi: u64,
+    /// Inkling: the image's pixel height and width before its padding to
+    /// 40-pixel blocks (the grid above counts 20-pixel patches).
+    pub source: Option<(u32, u32)>,
+}
+/// Inkling images scaled down because they passed 4096 px a side or the patch limit.
+pub static INKLING_RESCALED: AtomicU64 = AtomicU64::new(0);
+pub const INKLING_BLOCK: usize = 40;
+pub const INKLING_MAX_SIDE: usize = 4096;
+pub const INKLING_MAX_PATCHES: usize = 32768;
+fn inkling_patches(h: usize, w: usize) -> usize {
+    h.div_ceil(INKLING_BLOCK) * 2 * w.div_ceil(INKLING_BLOCK) * 2
 }
 impl Image {
     pub fn tokens(&self) -> usize {
@@ -224,6 +235,125 @@ pub fn prepare(raw: &[u8], max: usize) -> Result<Image> {
         pixels,
         lo,
         hi,
+        source: None,
+    })
+}
+/// Decodes an image to composited 8-bit RGB the way prepare() does, without resizing.
+fn decode_rgb(raw: &[u8]) -> Result<(Vec<u8>, usize, usize)> {
+    if raw.len() > 32 * 1024 * 1024 {
+        return Err(bad("image exceeds the size limit"));
+    }
+    let mut reader = ImageReader::new(Cursor::new(raw))
+        .with_guessed_format()
+        .map_err(|_| bad("image could not be decoded"))?;
+    if !matches!(
+        reader.format(),
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif)
+    ) {
+        return Err(bad("unsupported image format"));
+    }
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(384 * 1024 * 1024);
+    reader.limits(limits);
+    let is_jpeg = reader.format() == Some(ImageFormat::Jpeg);
+    let mut decoder = reader.into_decoder().map_err(|_| bad("image could not be decoded"))?;
+    let (w, h) = decoder.dimensions();
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || w * h > 32 * 1024 * 1024 {
+        return Err(bad("source image exceeds the pixel limit"));
+    }
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = if is_jpeg {
+        let mut jpeg = turbojpeg::Decompressor::new().map_err(|_| bad("JPEG decoder unavailable"))?;
+        let header = jpeg.read_header(raw).map_err(|_| bad("image could not be decoded"))?;
+        if (header.width, header.height) != (w, h) {
+            return Err(bad("JPEG dimensions changed"));
+        }
+        jpeg.set_scan_limit(100).map_err(|_| bad("invalid JPEG limits"))?;
+        let mut output = turbojpeg::Image {
+            pixels: vec![0; w * h * 3],
+            width: w,
+            pitch: w * 3,
+            height: h,
+            format: turbojpeg::PixelFormat::RGB,
+        };
+        jpeg.decompress(raw, output.as_deref_mut()).map_err(|_| bad("image could not be decoded"))?;
+        DynamicImage::ImageRgb8(
+            image::RgbImage::from_raw(w as u32, h as u32, output.pixels).ok_or_else(|| bad("invalid JPEG pixels"))?,
+        )
+    } else {
+        DynamicImage::from_decoder(decoder).map_err(|_| bad("image could not be decoded"))?
+    };
+    decoded.apply_orientation(orientation);
+    let (dh, dw) = (decoded.height() as usize, decoded.width() as usize);
+    let rgba = if let DynamicImage::ImageLuma16(ref gray) = decoded {
+        image::RgbaImage::from_fn(gray.width(), gray.height(), |x, y| {
+            let v = gray.get_pixel(x, y).0[0].min(255) as u8;
+            image::Rgba([v, v, v, 255])
+        })
+    } else {
+        decoded.to_rgba8()
+    };
+    let mut rgb = Vec::with_capacity(dw * dh * 3);
+    for p in rgba.as_raw().as_chunks::<4>().0 {
+        let a = p[3] as u32;
+        for &v in &p[..3] {
+            rgb.push(((v as u32 * a + 255 * (255 - a) + 127) / 255) as u8)
+        }
+    }
+    Ok((rgb, dh, dw))
+}
+/// The size an Inkling image is encoded at: its own when no side passes 4096 px and
+/// its patches fit `max_patches`, else the largest area-preserving scale that does.
+pub fn inkling_geometry(h: usize, w: usize, max_patches: usize) -> Result<(usize, usize)> {
+    if h == 0 || w == 0 || h.max(w) as f64 / h.min(w) as f64 > 200. || max_patches < 4 {
+        return Err(bad("invalid image dimensions or patch budget"));
+    }
+    if h <= INKLING_MAX_SIDE && w <= INKLING_MAX_SIDE && inkling_patches(h, w) <= max_patches {
+        return Ok((h, w));
+    }
+    let side = INKLING_MAX_SIDE as f64 / h.max(w) as f64;
+    let area = (max_patches as f64 * 400. / (h * w) as f64).sqrt();
+    let scale = side.min(area).min(1.);
+    let (mut oh, mut ow) = (((h as f64 * scale) as usize).max(1), ((w as f64 * scale) as usize).max(1));
+    while inkling_patches(oh, ow) > max_patches {
+        if oh >= ow { oh -= INKLING_BLOCK.min(oh - 1) } else { ow -= INKLING_BLOCK.min(ow - 1) }
+    }
+    Ok((oh, ow))
+}
+/// An Inkling image: decoded without resizing (unless past the limits above), padded with
+/// zeros to whole 40-pixel blocks (the encoder pads with -1 from the extents), its grid in
+/// 20-pixel patches.
+pub fn prepare_inkling(raw: &[u8], max_patches: usize) -> Result<Image> {
+    let (mut rgb, mut dh, mut dw) = decode_rgb(raw)?;
+    let (oh, ow) = inkling_geometry(dh, dw, max_patches)?;
+    if (oh, ow) != (dh, dw) {
+        INKLING_RESCALED.fetch_add(1, Ordering::Relaxed);
+        eprintln!("image_rescaled inkling original={dw}x{dh} actual={ow}x{oh}");
+        rgb = resize(&rgb, dh, dw, oh, ow);
+        (dh, dw) = (oh, ow);
+    }
+    let (rows, cols) = (dh.div_ceil(INKLING_BLOCK), dw.div_ceil(INKLING_BLOCK));
+    let stride = cols * INKLING_BLOCK * 3;
+    let mut pixels = vec![0u8; rows * INKLING_BLOCK * stride];
+    for y in 0..dh {
+        pixels[y * stride..y * stride + dw * 3].copy_from_slice(&rgb[y * dw * 3..(y + 1) * dw * 3]);
+    }
+    let (h, w) = (rows * 2, cols * 2);
+    let mut hash = Sha256::new();
+    hash.update(b"inkling2-image-v1\0");
+    for v in [h, w, dh, dw] {
+        hash.update((v as u32).to_le_bytes());
+    }
+    hash.update(&pixels);
+    let hash = hash.finalize();
+    Ok(Image {
+        h,
+        w,
+        pixels,
+        lo: u64::from_le_bytes(hash[..8].try_into().unwrap()),
+        hi: u64::from_le_bytes(hash[8..16].try_into().unwrap()),
+        source: Some((dh as u32, dw as u32)),
     })
 }
 pub fn data_url(url: &Value) -> Result<Vec<u8>> {
@@ -289,6 +419,9 @@ impl Frontend {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
+        // Inkling's template places <|unused_200054|> where Qwen's places <|image_pad|>.
+        let inkling = self.chat_templates.select(body).source.contains("<|unused_200054|>");
+        let pad_text = if inkling { "<|unused_200054|>" } else { "<|image_pad|>" };
         let ms = stripped["messages"]
             .as_array_mut()
             .ok_or_else(|| bad("messages must be an array"))?;
@@ -323,7 +456,11 @@ impl Frontend {
                         } else {
                             &part["image_url"]
                         };
-                        let image = self.images.prepare(&data_url(url)?, self.preparation.max_image_pixels)?;
+                        let image = if inkling {
+                            self.images.prepare_inkling(&data_url(url)?, INKLING_MAX_PATCHES)?
+                        } else {
+                            self.images.prepare(&data_url(url)?, self.preparation.max_image_pixels)?
+                        };
                         total += image.pixels.len();
                         if total > 256 * 1024 * 1024 {
                             return Err(crate::ApiError(
@@ -360,7 +497,7 @@ impl Frontend {
         let marker = format!("\0justfit-pad-{nonce}\0");
         let selected=self.chat_templates.select(body);
         crate::chat_templates::accepts(selected,&normalized)?;
-        let template = selected.source.replace("<|image_pad|>", &marker);
+        let template = selected.source.replace(pad_text, &marker);
         let mut request = body.clone();
         let add_generation=if render_only {body.get("add_generation_prompt").map_or(Ok(true),|value|value.as_bool().ok_or_else(||bad("add_generation_prompt must be a boolean")))?}else{true};
         request["add_generation_prompt"] = json!(add_generation);
@@ -370,8 +507,8 @@ impl Frontend {
         let suffix = marked
             .strip_prefix(&history)
             .ok_or_else(|| bad("chat template must end with an assistant generation prefix"))?;
-        let thinking = suffix.rfind("<think>") > suffix.rfind("</think>");
-        if add_generation&&suffix.is_empty(){return Err(bad("chat template must end with an assistant generation prefix"));}
+        let thinking = self.open_generation() || suffix.rfind("<think>") > suffix.rfind("</think>");
+        if add_generation&&suffix.is_empty()&&!self.open_generation(){return Err(bad("chat template must end with an assistant generation prefix"));}
         let generation = self.encode(suffix, false)?.len() as u32;
         let mut positions = Vec::new();
         let mut prompt = String::new();
@@ -379,8 +516,8 @@ impl Frontend {
         for (i, part) in parts.iter().enumerate() {
             prompt.push_str(part);
             if i + 1 < parts.len() {
-                positions.push((prompt.len(), prompt.len() + "<|image_pad|>".len()));
-                prompt.push_str("<|image_pad|>");
+                positions.push((prompt.len(), prompt.len() + pad_text.len()));
+                prompt.push_str(pad_text);
             }
         }
         let encoded = self
@@ -398,7 +535,7 @@ impl Frontend {
         }
         let pad = self
             .tokenizer
-            .token_to_id("<|image_pad|>")
+            .token_to_id(pad_text)
             .ok_or_else(|| bad("image pad token unavailable"))?;
         let tokens = encoded.get_ids();
         let expanded_len = tokens.len() + images.iter().map(|i| i.tokens() - 1).sum::<usize>();
@@ -413,7 +550,8 @@ impl Frontend {
                 "context_length_exceeded".into(),
             ));
         }
-        if 94 + expanded_len * 4 + images.len() * 32 + total > 256 * 1024 * 1024 {
+        let span_bytes = if inkling { 40 } else { 32 };
+        if 94 + expanded_len * 4 + images.len() * span_bytes + total > 256 * 1024 * 1024 {
             return Err(bad("images exceed request size limit"));
         }
         let mut expanded = Vec::with_capacity(expanded_len);
@@ -433,17 +571,42 @@ impl Frontend {
         expanded.extend(&tokens[cursor..]);
         let mut prepared = self.generation_media(body, id, expanded, thinking, generation)?;
         prepared.frame.payload[34..38].copy_from_slice(&(images.len() as u32).to_le_bytes());
+        if inkling {
+            // RequestInklingImages: spans carry the pixel extents (engine Model.hpp).
+            let flags = u32::from_le_bytes(prepared.frame.payload[82..86].try_into().unwrap()) | 1 << 3;
+            prepared.frame.payload[82..86].copy_from_slice(&flags.to_le_bytes());
+        }
         for (span, image) in spans.iter().zip(&images) {
             for v in span {
                 prepared.frame.payload.extend(v.to_le_bytes())
             }
             prepared.frame.payload.extend(image.lo.to_le_bytes());
             prepared.frame.payload.extend(image.hi.to_le_bytes());
+            if let Some((sh, sw)) = image.source {
+                prepared.frame.payload.extend(sh.to_le_bytes());
+                prepared.frame.payload.extend(sw.to_le_bytes());
+            }
         }
         for image in images {
             prepared.frame.payload.extend_from_slice(&image.pixels)
         }
         Ok(MediaResult::Generation(Box::new(prepared)))
+    }
+}
+
+#[cfg(test)]
+mod inkling_geometry_tests{
+    use super::*;
+    #[test]
+    fn inkling_keeps_images_within_limits_and_scales_only_past_them(){
+        assert_eq!(inkling_geometry(41,83,INKLING_MAX_PATCHES).unwrap(),(41,83));
+        assert_eq!(inkling_geometry(4096,2048,INKLING_MAX_PATCHES).unwrap(),(4096,2048));
+        assert_eq!(inkling_patches(3600,3640),32760);
+        assert_eq!(inkling_geometry(3600,3640,INKLING_MAX_PATCHES).unwrap(),(3600,3640));
+        let (h,w)=inkling_geometry(4096,4096,INKLING_MAX_PATCHES).unwrap();
+        assert!(inkling_patches(h,w)<=INKLING_MAX_PATCHES && h<4096 && w<4096);
+        let (h,w)=inkling_geometry(8000,2000,INKLING_MAX_PATCHES).unwrap();
+        assert!(h<=INKLING_MAX_SIDE && inkling_patches(h,w)<=INKLING_MAX_PATCHES);
     }
 }
 

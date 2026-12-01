@@ -10,14 +10,17 @@ the same port:
 | Anthropic Messages | `/v1/messages`, `/v1/messages/count_tokens` | Claude Code, the Anthropic SDK |
 | Ollama | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/version` | the `ollama` CLI and apps that only offer an "Ollama" provider |
 
-The served model is `mlx-community/Qwen3.8-27B-4bit` unless you chose another
-one; `GET /v1/models` (and `GET /api/tags`) lists every accepted name.
+The served model is `Inkling-2-Mini` on Macs with 24 GB or more,
+`mlx-community/Qwen3.8-27B-4bit` with `--model mlx-community/Qwen3.8-27B-4bit`,
+and Bonsai 2 on 16 GB Macs; `GET /v1/models` (and `GET /api/tags`) lists every
+accepted name.
 
 ## Thinking on or off: `:instant`
 
 The model thinks before it answers by default. Every model name also has an
-`:instant` variant, for example `mlx-community/Qwen3.8-27B-4bit:instant`, that
-answers without thinking. Use it in clients that let you pick a model but not
+`:instant` variant, for example `Inkling-2-Mini:instant`, that answers without
+thinking (Inkling 2 Mini may still think briefly first; send
+`"thinking_budget": 0` to start the answer without a thinking message). Use it in clients that let you pick a model but not
 send reasoning settings (Ollama apps, an "Instant" model in Open WebUI).
 An explicit setting in the request still wins: `reasoning_effort`,
 `chat_template_kwargs.enable_thinking`, Responses `reasoning.effort`,
@@ -44,7 +47,7 @@ with `--api-key`, export `JUSTFIT_API_KEY` before `launch`.
 
 Both agents send long system prompts (Claude Code about 12K tokens). The
 first request after the server starts pays for that prefill; later requests
-reuse the cached prefix. On an M4 Pro, fixing a one-line bug took 106 s the
+reuse the cached prefix. With Qwen3.8-27B on an M4 Pro (2.7.0), fixing a one-line bug took 106 s the
 first time and 16 s after that with Claude Code, and 75 s with Codex.
 
 The agents report the model as unknown (`unrecognized_model`, "model metadata
@@ -57,7 +60,7 @@ or start JustFit on Ollama's port with `justfit serve --port 11434` (stop
 Ollama first). For the CLI:
 
 ```bash
-OLLAMA_HOST=http://127.0.0.1:8000 ollama run mlx-community/Qwen3.8-27B-4bit
+OLLAMA_HOST=http://127.0.0.1:8000 ollama run Inkling-2-Mini
 ```
 
 `:latest` tags are accepted. With the chat page off (`--no-webui`), `GET /` answers `Ollama is running`, the heartbeat Ollama clients check. Mapped request fields: `messages` (including

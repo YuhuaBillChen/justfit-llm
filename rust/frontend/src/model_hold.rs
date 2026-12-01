@@ -13,7 +13,7 @@ pub(crate) fn verify(root:&Path,record:&Value)->Result<()>{
     let gguf=record["target_format"]=="gguf";let mut names=vec!["version","model","family","target_format","vision_format","sources","files"];if gguf{names.push("metadata");}
     if !keys(record,&names)||record["version"].as_u64()!=Some(1)||record["model"].as_str().is_none()||record["family"].as_str().is_none()
         ||!matches!(record["target_format"].as_str(),Some("mlx-affine"|"gguf"))||!matches!(record["vision_format"].as_str(),Some("none"|"safetensors"|"gguf"))||(gguf&&!hex(&record["metadata"],64))
-        ||!keys(&record["sources"],&["target","draft"]){return Err("invalid resolved model record".into());}
+        ||!(keys(&record["sources"],&["target","draft"])||(gguf&&record["vision_format"]=="safetensors"&&keys(&record["sources"],&["target","draft","vision"]))){return Err("invalid resolved model record".into());}
     for source in record["sources"].as_object().unwrap().values(){if !keys(source,&["repo","revision"])||source["repo"].as_str().is_none()||(!source["revision"].is_null()&&!hex(&source["revision"],40)){return Err("invalid resolved model source".into());}}
     for (name,entry) in record["files"].as_object().ok_or("invalid resolved model files")?{
         if !crate::model_install::safe_path(name)||!keys(entry,&["path","bytes","mtime_ns","ctime_ns","digest"])||entry["path"].as_str().is_none()
@@ -77,6 +77,16 @@ mod tests{
     impl Drop for Fixture{fn drop(&mut self){fs::remove_dir_all(&self.root).unwrap();}}
     struct Owned(Child);
     impl Drop for Owned{fn drop(&mut self){let _=self.0.kill();let _=self.0.wait();}}
+    #[test]
+    fn hub_inkling_record_names_its_pinned_vision_tower_source(){
+        // source_hub::resolve adds sources.vision for a GGUF target whose tower is an MLX shard.
+        let sources=json!({"target":{"repo":"o/t","revision":"a".repeat(40)},"draft":{"repo":"o/d","revision":"b".repeat(40)},"vision":{"repo":"o/v","revision":"c".repeat(40)}});
+        let record=|vision:&str|json!({"version":1,"model":"o/t","family":"Inkling-2-Mini","target_format":"gguf","vision_format":vision,"metadata":"d".repeat(64),"sources":sources.clone(),"files":{}});
+        let root=std::env::temp_dir();
+        assert!(verify(&root,&record("safetensors")).is_ok());
+        assert!(verify(&root,&record("gguf")).is_err());
+        assert!(verify(&root,&record("none")).is_err());
+    }
     #[test]
     fn source_assembly_is_held_against_collection_until_drop(){
         if isolated_case("source_assembly_is_held_against_collection_until_drop"){return;}

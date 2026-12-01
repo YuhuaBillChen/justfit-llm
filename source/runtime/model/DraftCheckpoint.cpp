@@ -31,7 +31,8 @@ void quantized(Image &image, std::initializer_list<std::pair<std::string, uint32
     section.parts.push_back(std::move(part));
     sourceRows += count;
   }
-  if (sourceRows != rows) throw WeightStoreError("draft projection parts do not fill its rows");
+  if (sourceRows > rows || rows - sourceRows >= kQ4StorageN)
+    throw WeightStoreError("invalid draft projection padding");
   affine::append(image, std::move(section));
 }
 
@@ -44,7 +45,7 @@ Image layerImage(const DFlashDraftLayout &layout, uint32_t layer) {
   const uint32_t kv = layout.kvHeads * layout.attentionHeadDimension;
   const auto convolution = [&](const std::string &name) {
     copy(result, name + ".base_kernel", {JUSTFIT_DRAFT_CONVOLUTION_STAGES, JUSTFIT_DRAFT_CONVOLUTION_TAPS, hidden});
-    quantized(result, {{name + ".kernel_projection", layout.dynamicSize}}, layout.dynamicSize, hidden);
+    quantized(result, {{name + ".kernel_projection", layout.dynamicSize}}, layout.dynamicStorageWidth(), hidden);
   };
   copy(result, prefix + "input_layernorm.weight", {hidden});
   convolution(prefix + "attention_conv");

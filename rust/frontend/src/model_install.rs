@@ -7,10 +7,27 @@ use std::{collections::{BTreeMap,BTreeSet},fs,io::Read,os::{fd::AsRawFd,unix::fs
 pub const DEFAULT_MODEL:&str="mlx-community/Qwen3.8-27B-4bit";
 pub const DEFAULT_REVISION:&str="3e6447f082e89cc7f0bc6e5441afd38dfce760ff";
 pub const DEFAULT_DRAFT:&str="incoai/Qwen3.8-27B-DFlash2";
+/// Inkling 2 Mini's DSpark draft: mtp.safetensors of the official repository (Apache-2.0), pinned.
+pub const INKLING_DSPARK:&str="thinkingmachines/Inkling-2-Mini";
+pub const INKLING_DSPARK_REVISION:&str="b85c3cfa615fc413cc9af3379f491b963f3b586a";
+/// Inkling 2 Mini as served by 2.8: the IQ4_NL GGUF (`--model inkling` is this).
+pub const INKLING_MODEL:&str="ggml-org/Inkling-2-Mini-GGUF:IQ4_NL";
+/// Inkling 2 Mini's default draft: Inco AI's DFlash2, pinned with its weights' SHA-256.
+pub const INKLING_DFLASH2:&str="incoai/Inkling-2-Mini-DFlash2";
+pub const INKLING_DFLASH2_REVISION:&str="4f9088ea66c21f2b99ed657d1941c306b03e84d2";
+pub const INKLING_DFLASH2_SHA256:&str="217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee";
+/// Inkling 2 Mini's vision tower: shard 4 of the MLX 4-bit checkpoint (BF16 tower) and its config.
+pub const INKLING_VISION:&str="mlx-community/Inkling-2-Mini-4bit";
+pub const INKLING_VISION_REVISION:&str="9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62";
+pub const INKLING_VISION_SHARD:&str="model-00004-of-00004.safetensors";
+pub const INKLING_VISION_SHA256:&str="760cbed0fa51b69be20427da7cb1953043b664da717cc4413836468c8dbe3685";
 pub const DEFAULT_DRAFT_REVISION:&str="dedf8df68adfb1afeaf7b7480c0a0243108177b4";
 pub const PACKED_MODEL:&str="incoai/Qwen3.8-27B-Splash";
 const PACKED_REVISION:&str="9d27070b71f7142c6b6025f03ac011d70a73cb48";
-pub(crate) fn source_revision<'a>(spec:&str,revision:Option<&'a str>)->&'a str{revision.unwrap_or(if spec==DEFAULT_MODEL{DEFAULT_REVISION}else{"main"})}
+// The default Inkling spec names its variant (INKLING_MODEL): it pins like the bare repository.
+pub(crate) fn source_revision<'a>(spec:&str,revision:Option<&'a str>)->&'a str{revision.unwrap_or(if spec==DEFAULT_MODEL{DEFAULT_REVISION}else if spec==INKLING_GGUF||spec==INKLING_MODEL{INKLING_GGUF_REVISION}else{"main"})}
+pub const INKLING_GGUF:&str="ggml-org/Inkling-2-Mini-GGUF";
+pub const INKLING_GGUF_REVISION:&str="e8a2cecf0e78914f07cc27b9be711a9b2c7561d9";
 const DEFAULT_MANIFEST:&str="40121d0d933fb27a7206248a592451f9ebbd73671f19ce3162cf27a7db0968d5";
 const MAX_JSON:u64=64*1024*1024;
 #[derive(Clone,Debug)]
@@ -93,7 +110,11 @@ pub(crate) fn hub_cache()->Result<PathBuf> {
     match std::env::var_os("HF_HUB_CACHE").or_else(||std::env::var_os("HUGGINGFACE_HUB_CACHE")){Some(path)=>Ok(expanded(PathBuf::from(path))),None=>Ok(hf_home()?.join("hub"))}
 }
 pub fn cached_source_draft(family:&str)->Result<PathBuf>{
+    if family=="Inkling-2-Mini"{if let Ok(path)=cached_draft_repo(INKLING_DFLASH2){return Ok(path);}return cached_draft_repo(INKLING_DSPARK);}
     let repo=match family{"Qwen3.8-27B"=>"incoai/Qwen3.8-27B-DFlash2","Qwen3.6-35B-A3B"=>"incoai/Qwen3.6-35B-A3B-DFlash2",_=>return Err("no known source draft for model family".into())};
+    cached_draft_repo(repo)
+}
+fn cached_draft_repo(repo:&str)->Result<PathBuf>{
     let root=hub_cache()?.join(format!("models--{}",repo.replace('/',"--")));let commit=fs::read_to_string(root.join("refs/main"))?;let commit=commit.trim();if !hex(commit,40){return Err("invalid cached draft commit".into());}let path=root.join("snapshots").join(commit);if !path.is_dir(){return Err("default draft is not cached; supply --draft-model".into());}Ok(path.canonicalize()?)
 }
 pub(crate) fn repository_cache(project:&Path,repo:&str)->PathBuf {
@@ -313,6 +334,9 @@ mod snapshot_contract {
         assert_eq!(source_revision(DEFAULT_MODEL,None),"3e6447f082e89cc7f0bc6e5441afd38dfce760ff");
         assert_eq!(source_revision(DEFAULT_MODEL,Some("owner-revision")),"owner-revision");
         assert_eq!(source_revision("owner/source",None),"main");
+        assert_eq!(source_revision(INKLING_MODEL,None),INKLING_GGUF_REVISION);
+        assert_eq!(source_revision(INKLING_GGUF,None),INKLING_GGUF_REVISION);
+        assert_eq!(source_revision("ggml-org/Inkling-2-Mini-GGUF:Q8_0",None),"main");
         assert_eq!(PACKED_MODEL,"incoai/Qwen3.8-27B-Splash");
         assert_eq!(DEFAULT_DRAFT_REVISION,"dedf8df68adfb1afeaf7b7480c0a0243108177b4");
     }

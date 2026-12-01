@@ -47,12 +47,12 @@ template <class Acc, class Fn> inline void gguf_elements(thread Acc &acc, Fn fn)
 // one simdgroup stages alone, the threadgroup's otherwise), and, when `matmuls`, run the Rows-row matmul2d of `input`
 // on the stage. Threads that run no matmuls still stage and meet every barrier: in MSL a barrier inside a conditional
 // must be reached by every thread of the threadgroup.
-template <class F, ushort Rows, ushort Cols, ushort KS, ushort Threads, class Acc>
+template <class F, ushort Rows, ushort Cols, ushort KS, ushort Threads, class Acc, bool MetaPrefetch = (Threads == 32)>
 inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size,
                               uint output_origin, threadgroup half *stage, threadgroup half2 *tl, uint thread_index,
                               uint step_begin, uint step_end, bool matmuls, thread Acc &acc) {
   // Prefetch: the steps whose weights are loaded ahead of the one being staged.
-  constexpr ushort Prefetch = 1, GPS = KS / 32, Items = Cols * GPS, IPT = (Items + Threads - 1) / Threads;
+  constexpr ushort GPS = KS / 32, Items = Cols * GPS, IPT = (Items + Threads - 1) / Threads;
   auto a = tensor(input, dextents<int, 2>{int(input_size), Rows}, array<int, 2>{1, int(input_size)});
   constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroups<1>> operation;
@@ -64,41 +64,79 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + KS * Cols, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
   auto b0 = bt0.slice<KS, Cols>(0, 0), b1 = bt1.slice<KS, Cols>(0, 0);
-  typename F::Payload packed[Prefetch][IPT]; typename F::Meta hdr[IPT]; uint hdr_unit[IPT];
-  const uint unit0 = (step_begin * GPS) / F::MetaGroups;
-#pragma unroll
-  for (ushort it = 0; it < IPT; ++it) {
-    const uint item = thread_index + it * Threads; const bool live = item < Items;
-    const uint col = live ? item % Cols : 0, gi = live ? item / Cols : 0;
-#pragma unroll
-    for (ushort pf = 0; pf < Prefetch; ++pf) {
-      const ulong g = ulong(step_begin + pf) * GPS + gi;
-      if (live && step_begin + pf < step_end) packed[pf][it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
-    }
-    hdr[it] = F::loadMeta(tmeta + (ulong(unit0) * QUANT_TILE_ROWS + col) * F::MetaBytes); hdr_unit[it] = unit0;
-  }
-  for (uint step = step_begin; step < step_end; ++step) {
-    threadgroup half *buf = stage + (step & 1) * (KS * Cols);
+  if constexpr (MetaPrefetch) {
+    typename F::Payload packed[IPT]; typename F::Meta hdr[IPT];
 #pragma unroll
     for (ushort it = 0; it < IPT; ++it) {
-      const uint item = thread_index + it * Threads; if (item >= Items) break;
-      const uint col = item % Cols, gi = item / Cols, g = step * GPS + gi, unit = g / F::MetaGroups; const ushort j = g % F::MetaGroups;
-      if (unit != hdr_unit[it]) { hdr[it] = F::loadMeta(tmeta + (ulong(unit) * QUANT_TILE_ROWS + col) * F::MetaBytes); hdr_unit[it] = unit; }
-      dequant32<F>(packed[0][it], hdr[it], j, tl, buf + col * KS + gi * 32);
+      const uint item = thread_index + it * Threads; const bool live = item < Items;
+      const uint col = live ? item % Cols : 0, gi = live ? item / Cols : 0;
+      const ulong g = ulong(step_begin) * GPS + gi;
+      if (live && step_begin < step_end) {
+        packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
+        hdr[it] = F::loadMeta(tmeta + (ulong(g / F::MetaGroups) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+      }
     }
-    if constexpr (Threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
-    else threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (step + Prefetch < step_end) {
+    for (uint step = step_begin; step < step_end; ++step) {
+      threadgroup half *buf = stage + (step & 1) * (KS * Cols);
 #pragma unroll
       for (ushort it = 0; it < IPT; ++it) {
         const uint item = thread_index + it * Threads; if (item >= Items) break;
-        const uint col = item % Cols, gi = item / Cols; const ulong g = ulong(step + Prefetch) * GPS + gi;
-        packed[Prefetch - 1][it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
+        const uint col = item % Cols, gi = item / Cols, g = step * GPS + gi;
+        dequant32<F>(packed[it], hdr[it], g % F::MetaGroups, tl, buf + col * KS + gi * 32);
+      }
+      if constexpr (Threads == 32) simdgroup_barrier(mem_flags::mem_threadgroup);
+      else threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (step + 1 < step_end) {
+#pragma unroll
+        for (ushort it = 0; it < IPT; ++it) {
+          const uint item = thread_index + it * Threads; if (item >= Items) break;
+          const uint col = item % Cols, gi = item / Cols;
+          const ulong g = ulong(step + 1) * GPS + gi;
+          packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
+          const uint unit = uint(g / F::MetaGroups);
+          if (unit != (step * GPS + gi) / F::MetaGroups)
+            hdr[it] = F::loadMeta(tmeta + (ulong(unit) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+        }
+      }
+      if (matmuls) {
+        auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
+        if (step & 1) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
       }
     }
-    if (matmuls) {
-      auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
-      if (step & 1) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
+  } else {
+    typename F::Payload packed[IPT]; typename F::Meta hdr[IPT]; uint hdr_unit[IPT];
+    const uint unit0 = (step_begin * GPS) / F::MetaGroups;
+#pragma unroll
+    for (ushort it = 0; it < IPT; ++it) {
+      const uint item = thread_index + it * Threads; const bool live = item < Items;
+      const uint col = live ? item % Cols : 0, gi = live ? item / Cols : 0;
+      const ulong g = ulong(step_begin) * GPS + gi;
+      if (live && step_begin < step_end)
+        packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
+      hdr[it] = F::loadMeta(tmeta + (ulong(unit0) * QUANT_TILE_ROWS + col) * F::MetaBytes); hdr_unit[it] = unit0;
+    }
+    for (uint step = step_begin; step < step_end; ++step) {
+      threadgroup half *buf = stage + (step & 1) * (KS * Cols);
+#pragma unroll
+      for (ushort it = 0; it < IPT; ++it) {
+        const uint item = thread_index + it * Threads; if (item >= Items) break;
+        const uint col = item % Cols, gi = item / Cols, g = step * GPS + gi, unit = g / F::MetaGroups;
+        if (unit != hdr_unit[it]) { hdr[it] = F::loadMeta(tmeta + (ulong(unit) * QUANT_TILE_ROWS + col) * F::MetaBytes); hdr_unit[it] = unit; }
+        dequant32<F>(packed[it], hdr[it], g % F::MetaGroups, tl, buf + col * KS + gi * 32);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (step + 1 < step_end) {
+#pragma unroll
+        for (ushort it = 0; it < IPT; ++it) {
+          const uint item = thread_index + it * Threads; if (item >= Items) break;
+          const uint col = item % Cols, gi = item / Cols; const ulong g = ulong(step + 1) * GPS + gi;
+          packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
+        }
+      }
+      if (matmuls) {
+        auto a_slice = a.template slice<KS, Rows>(step * KS, 0);
+        if (step & 1) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
+      }
     }
   }
 }
@@ -111,6 +149,79 @@ inline void staged_accumulate(device bfloat *input, device uchar *w0, device uch
                                            step_end, true, acc);
   simdgroup_barrier(mem_flags::mem_threadgroup);   // the stage may be reused by a following accumulate
 }
+
+// Dual-half decode/MoE tile loop for tileRows=64 (33..64 live rows):
+// Dequantizes each K step of the 32 columns ONCE into `stage` (with meta prefetch),
+// then runs BOTH acc0 (R0=32 rows, [0..31]) and acc1 (R1=8/16/24/32 rows, [32..32+R1-1])
+// against the same stage! 100% bitwise identical to two separate m32 tiles while cutting
+// expert weight reads and dequantization in half for heavy experts!
+template <class F, ushort R0, ushort R1, ushort Cols, ushort KS, class Acc0, class Acc1>
+inline void staged_accumulate_dual(device bfloat *input0, device bfloat *input1,
+                                   device uchar *w0, device uchar *w1, device uchar *meta,
+                                   uint input_size, uint output_origin,
+                                   threadgroup half *stage, threadgroup half2 *tl,
+                                   uint simd_lane, uint step_begin, uint step_end,
+                                   thread Acc0 &acc0, thread Acc1 &acc1) {
+  constexpr ushort GPS = KS / 32, Items = Cols * GPS, IPT = (Items + 31) / 32;
+  auto a0 = tensor(input0, dextents<int, 2>{int(input_size), R0}, array<int, 2>{1, int(input_size)});
+  auto a1 = tensor(input1, dextents<int, 2>{int(input_size), R1}, array<int, 2>{1, int(input_size)});
+  constexpr auto desc0 = matmul2d_descriptor(R0, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto desc1 = matmul2d_descriptor(R1, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc0, execution_simdgroups<1>> op0;
+  matmul2d<desc1, execution_simdgroups<1>> op1;
+  const uint groups = input_size / 32, units = groups / F::MetaGroups;
+  const uint plane_tile = output_origin / QUANT_TILE_ROWS, plane_row = output_origin % QUANT_TILE_ROWS;
+  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
+  device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
+  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + KS * Cols, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
+  auto b0 = bt0.slice<KS, Cols>(0, 0), b1 = bt1.slice<KS, Cols>(0, 0);
+  typename F::Payload packed[IPT]; typename F::Meta hdr[IPT];
+#pragma unroll
+  for (ushort it = 0; it < IPT; ++it) {
+    const uint item = simd_lane + it * 32u; const bool live = item < Items;
+    const uint col = live ? item % Cols : 0, gi = live ? item / Cols : 0;
+    const ulong g = ulong(step_begin) * GPS + gi;
+    if (live && step_begin < step_end) {
+      packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
+      hdr[it] = F::loadMeta(tmeta + (ulong(g / F::MetaGroups) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+    }
+  }
+  for (uint step = step_begin; step < step_end; ++step) {
+    threadgroup half *buf = stage + (step & 1) * (KS * Cols);
+#pragma unroll
+    for (ushort it = 0; it < IPT; ++it) {
+      const uint item = simd_lane + it * 32u; if (item >= Items) break;
+      const uint col = item % Cols, gi = item / Cols, g = step * GPS + gi;
+      dequant32<F>(packed[it], hdr[it], g % F::MetaGroups, tl, buf + col * KS + gi * 32);
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (step + 1 < step_end) {
+#pragma unroll
+      for (ushort it = 0; it < IPT; ++it) {
+        const uint item = simd_lane + it * 32u; if (item >= Items) break;
+        const uint col = item % Cols, gi = item / Cols;
+        const ulong g = ulong(step + 1) * GPS + gi;
+        packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
+        const uint unit = uint(g / F::MetaGroups);
+        if (unit != (step * GPS + gi) / F::MetaGroups)
+          hdr[it] = F::loadMeta(tmeta + (ulong(unit) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+      }
+    }
+    auto a0_slice = a0.template slice<KS, R0>(step * KS, 0);
+    auto a1_slice = a1.template slice<KS, R1>(step * KS, 0);
+    if (step & 1) {
+      op0.run(a0_slice, b1, acc0);
+      op1.run(a1_slice, b1, acc1);
+    } else {
+      op0.run(a0_slice, b0, acc0);
+      op1.run(a1_slice, b0, acc1);
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 
 // runtime dequantizer selection (uniform per threadgroup): the format's pair table, which every thread of the
 // threadgroup fills, then its tile loop

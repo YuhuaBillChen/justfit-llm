@@ -33,7 +33,7 @@ inline void gguf_store_sums(thread Acc &acc, uint splits, uint split, device coh
 // a multiple of the tile) skip their matmuls and stores, so a chunk costs its rows rounded up to RowsPerSG rather than
 // to the tile (a 33-row Q4_K 17408 x 5120 chunk: 1.7x faster on M5 and M3 than a 128-row tile). Full tiles run this
 // loop too; a branch-free copy for them is no faster (M3 Max, M5 Max).
-template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, GgufEpilogue Ep = EpNone>
+template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, GgufEpilogue Ep = EpNone, bool MetaPrefetch = false>
 inline void gguf_prefill_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device bfloat *output,
                     uint input_size, uint output_origin, uint rows, threadgroup half *stage, threadgroup half2 *tl,
                     uint simd_lane, uint simd_group, uint out_stride, uint out_offset, device bfloat *aux = nullptr) {
@@ -41,7 +41,7 @@ inline void gguf_prefill_tile(device bfloat *input, device uchar *w0, device uch
   device bfloat *rows_input = input + ulong(simd_group) * RowsPerSG * input_size;
   auto acc = staged_accumulator<RowsPerSG, TileN, KS>(rows_input, input_size, stage);
   gguf_zero(acc);
-  gguf_staged_steps<F, RowsPerSG, TileN, KS, Simdgroups * 32>(rows_input, w0, w1, meta, input_size, output_origin, stage, tl,
+  gguf_staged_steps<F, RowsPerSG, TileN, KS, Simdgroups * 32, decltype(acc), MetaPrefetch>(rows_input, w0, w1, meta, input_size, output_origin, stage, tl,
                                                               simd_group * 32 + simd_lane, 0, input_size / KS, owns_rows,
                                                               acc);
   if (!owns_rows) return;
@@ -426,3 +426,140 @@ QUANT_FORMATS(GGUF_PREFILL_LEADING_INPUTS)
 #undef GGUF_PREFILL_TABLES
 #undef GGUF_PREFILL_THREAD
 #undef GGUF_PREFILL_BUFFERS
+
+// Apple9 Q8_0 prefill tile candidates (all KS=64, 100% bitwise identical to gguf_prefill_q80_a):
+// - r16s8: 16 rows/SG x 8 SGs = 128 rows/TG, 64 cols/TG (32 acc regs/thread vs 64)
+// - r16s4: 16 rows/SG x 4 SGs = 64 rows/TG, 64 cols/TG (32 acc regs/thread, 2x TGs)
+// - n32s4: 32 rows/SG x 4 SGs = 128 rows/TG, 32 cols/TG (32 acc regs/thread, 8KB TG mem, 2x TGs)
+kernel void gguf_prefill_q80_a_r16s8(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                                     device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                                     device bfloat *output [[buffer(4)]], constant GgufPrefillParams &p [[buffer(5)]],
+                                     uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half2 tl[1];
+  threadgroup half stage[2 * 64 * 64];
+  const uint first = group.x * 128u, rows = p.rows > first ? p.rows - first : 0;
+  gguf_prefill_tile<FmtQ80, 16, 8, 64, 64>(input + ulong(first) * p.input_size, w0, w1, meta,
+                                           output + ulong(first) * p.out_stride, p.input_size,
+                                           group.y * 64u, rows, stage, tl, simd_lane, simd_group,
+                                           p.out_stride, p.out_offset);
+}
+kernel void gguf_prefill_q80_a_r16s4(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                                     device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                                     device bfloat *output [[buffer(4)]], constant GgufPrefillParams &p [[buffer(5)]],
+                                     uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half2 tl[1];
+  threadgroup half stage[2 * 64 * 64];
+  const uint first = group.x * 64u, rows = p.rows > first ? p.rows - first : 0;
+  gguf_prefill_tile<FmtQ80, 16, 4, 64, 64>(input + ulong(first) * p.input_size, w0, w1, meta,
+                                           output + ulong(first) * p.out_stride, p.input_size,
+                                           group.y * 64u, rows, stage, tl, simd_lane, simd_group,
+                                           p.out_stride, p.out_offset);
+}
+kernel void gguf_prefill_q80_a_n32s4(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                                     device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                                     device bfloat *output [[buffer(4)]], constant GgufPrefillParams &p [[buffer(5)]],
+                                     uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half2 tl[1];
+  threadgroup half stage[2 * 32 * 64];
+  const uint first = group.x * 128u, rows = p.rows > first ? p.rows - first : 0;
+  gguf_prefill_tile<FmtQ80, 32, 4, 32, 64>(input + ulong(first) * p.input_size, w0, w1, meta,
+                                           output + ulong(first) * p.out_stride, p.input_size,
+                                           group.y * 32u, rows, stage, tl, simd_lane, simd_group,
+                                           p.out_stride, p.out_offset);
+}
+
+kernel void gguf_prefill_q80_a_n32s8(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                                     device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                                     device bfloat *output [[buffer(4)]], constant GgufPrefillParams &p [[buffer(5)]],
+                                     uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                                     uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half2 tl[1];
+  threadgroup half stage[2 * 32 * 64];
+  const uint first = group.x * 256u, rows = p.rows > first ? p.rows - first : 0;
+  gguf_prefill_tile<FmtQ80, 32, 8, 32, 64>(input + ulong(first) * p.input_size, w0, w1, meta,
+                                           output + ulong(first) * p.out_stride, p.input_size,
+                                           group.y * 32u, rows, stage, tl, simd_lane, simd_group,
+                                           p.out_stride, p.out_offset);
+}
+kernel void gguf_prefill_q80_a_r16s4n32(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                                        device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                                        device bfloat *output [[buffer(4)]], constant GgufPrefillParams &p [[buffer(5)]],
+                                        uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                                        uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half2 tl[1];
+  threadgroup half stage[2 * 32 * 64];
+  const uint first = group.x * 64u, rows = p.rows > first ? p.rows - first : 0;
+  gguf_prefill_tile<FmtQ80, 16, 4, 32, 64>(input + ulong(first) * p.input_size, w0, w1, meta,
+                                           output + ulong(first) * p.out_stride, p.input_size,
+                                           group.y * 32u, rows, stage, tl, simd_lane, simd_group,
+                                           p.out_stride, p.out_offset);
+}
+kernel void gguf_prefill_q80_a_r16s8n32(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                                        device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                                        device bfloat *output [[buffer(4)]], constant GgufPrefillParams &p [[buffer(5)]],
+                                        uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                                        uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half2 tl[1];
+  threadgroup half stage[2 * 32 * 64];
+  const uint first = group.x * 128u, rows = p.rows > first ? p.rows - first : 0;
+  gguf_prefill_tile<FmtQ80, 16, 8, 32, 64>(input + ulong(first) * p.input_size, w0, w1, meta,
+                                           output + ulong(first) * p.out_stride, p.input_size,
+                                           group.y * 32u, rows, stage, tl, simd_lane, simd_group,
+                                           p.out_stride, p.out_offset);
+}
+kernel void gguf_prefill_q80_a_n32s4_k32(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                                         device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                                         device bfloat *output [[buffer(4)]], constant GgufPrefillParams &p [[buffer(5)]],
+                                         uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                                         uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half2 tl[1];
+  threadgroup half stage[2 * 32 * 32];
+  const uint first = group.x * 128u, rows = p.rows > first ? p.rows - first : 0;
+  gguf_prefill_tile<FmtQ80, 32, 4, 32, 32>(input + ulong(first) * p.input_size, w0, w1, meta,
+                                           output + ulong(first) * p.out_stride, p.input_size,
+                                           group.y * 32u, rows, stage, tl, simd_lane, simd_group,
+                                           p.out_stride, p.out_offset);
+}
+kernel void gguf_prefill_q80_a_n32s4_meta(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                                          device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                                          device bfloat *output [[buffer(4)]], constant GgufPrefillParams &p [[buffer(5)]],
+                                          uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                                          uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half2 tl[1];
+  threadgroup half stage[2 * 32 * 64];
+  const uint first = group.x * 128u, rows = p.rows > first ? p.rows - first : 0;
+  gguf_prefill_tile<FmtQ80, 32, 4, 32, 64, EpNone, true>(input + ulong(first) * p.input_size, w0, w1, meta,
+                                                         output + ulong(first) * p.out_stride, p.input_size,
+                                                         group.y * 32u, rows, stage, tl, simd_lane, simd_group,
+                                                         p.out_stride, p.out_offset);
+}
+kernel void gguf_prefill_q80_a_n32s2_meta(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                                          device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                                          device bfloat *output [[buffer(4)]], constant GgufPrefillParams &p [[buffer(5)]],
+                                          uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                                          uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half2 tl[1];
+  threadgroup half stage[2 * 32 * 64];
+  const uint first = group.x * 64u, rows = p.rows > first ? p.rows - first : 0;
+  gguf_prefill_tile<FmtQ80, 32, 2, 32, 64, EpNone, true>(input + ulong(first) * p.input_size, w0, w1, meta,
+                                                         output + ulong(first) * p.out_stride, p.input_size,
+                                                         group.y * 32u, rows, stage, tl, simd_lane, simd_group,
+                                                         p.out_stride, p.out_offset);
+}
+kernel void gguf_prefill_q80_a_n32s4_k128_meta(device bfloat *input [[buffer(0)]], device uchar *w0 [[buffer(1)]],
+                                               device uchar *w1 [[buffer(2)]], device uchar *meta [[buffer(3)]],
+                                               device bfloat *output [[buffer(4)]], constant GgufPrefillParams &p [[buffer(5)]],
+                                               uint2 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],
+                                               uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup half2 tl[1];
+  threadgroup half stage[2 * 32 * 128];
+  const uint first = group.x * 128u, rows = p.rows > first ? p.rows - first : 0;
+  gguf_prefill_tile<FmtQ80, 32, 4, 32, 128, EpNone, true>(input + ulong(first) * p.input_size, w0, w1, meta,
+                                                          output + ulong(first) * p.out_stride, p.input_size,
+                                                          group.y * 32u, rows, stage, tl, simd_lane, simd_group,
+                                                          p.out_stride, p.out_offset);
+}
+

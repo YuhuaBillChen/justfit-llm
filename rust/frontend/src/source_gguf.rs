@@ -21,6 +21,28 @@ fn source(path: &Path) -> Result<PathBuf> {
         .canonicalize()?
         .join(path.file_name().ok_or("source name missing")?))
 }
+// An Inkling draft is DFlash2 (a directory with config.json and
+// model.safetensors, the default) or DSpark (mtp.safetensors, the fallback).
+fn inkling_local_draft(path: PathBuf) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+    if path.is_dir() {
+        let dspark = path.join("mtp.safetensors");
+        let weights = path.join("model.safetensors");
+        let config = path.join("config.json");
+        if dspark.is_file() && weights.is_file() {
+            return Err("choose one Inkling drafter per directory".into());
+        }
+        if weights.is_file() && config.is_file() {
+            return Ok((Some(path), None));
+        }
+        if dspark.is_file() {
+            return Ok((None, Some(dspark)));
+        }
+    } else if path.is_file() && path.file_name().is_some_and(|n| n == "mtp.safetensors") {
+        return Ok((None, Some(path)));
+    }
+    Err("Inkling draft needs mtp.safetensors or a DFlash2 checkpoint directory".into())
+}
+
 fn split_name(name: &str) -> Option<(&str, u32, u32)> {
     let stem = name.strip_suffix(".gguf")?;
     let (prefix, total) = stem.rsplit_once("-of-")?;
@@ -112,6 +134,17 @@ fn targets(target: &Path) -> Result<Vec<PathBuf>> {
     }
     ordered(paths)
 }
+/// The engine's vision source name: a GGUF projector, or Inkling's
+/// safetensors tower (its config carries an inkling2_vision vision_config).
+pub(crate) fn vision_kind(vision: bool, config: &Path) -> &'static str {
+    if !vision {
+        "none"
+    } else if source_mlx::read_json(config).is_ok_and(|c| c["vision_config"]["model_type"] == "inkling2_vision") {
+        "safetensors"
+    } else {
+        "gguf"
+    }
+}
 fn check(
     project: &Path,
     vision: bool,
@@ -121,7 +154,7 @@ fn check(
 ) -> Result<String> {
     let mut command = std::process::Command::new(project.join("source/build/justfit-engine"));
     command
-        .args(["model-check", "gguf", if vision { "gguf" } else { "none" }])
+        .args(["model-check", "gguf", vision_kind(vision, config)])
         .arg(config)
         .arg(metadata);
     if let Some(draft) = draft {
@@ -138,7 +171,7 @@ fn check(
     let value: Value = serde_json::from_slice(&output.stdout)?;
     let family = value["family"]
         .as_str()
-        .filter(|f| matches!(*f, "Qwen3.8-27B" | "Qwen3.6-35B-A3B"))
+        .filter(|f| matches!(*f, "Qwen3.8-27B" | "Qwen3.6-35B-A3B" | "Inkling-2-Mini"))
         .ok_or("no known DFlash2 draft for GGUF family")?;
     Ok(family.into())
 }
@@ -183,7 +216,25 @@ pub fn prepare(
     let family = check(project, false, &config_path, &metadata_path, None)?;
     header.require_loadable()?;
     let projector = mmproj.map(source).transpose()?;
-    if let Some(path) = &projector {
+    // Inkling's vision tower ships as a safetensors shard of its MLX checkpoint;
+    // its vision_config comes from the config.json beside that shard.
+    let tower = projector.as_ref().is_some_and(|p| p.extension().is_some_and(|e| e == "safetensors"));
+    if tower {
+        let path = projector.as_ref().unwrap();
+        if family != "Inkling-2-Mini" {
+            return Err("a safetensors vision tower is supported for Inkling 2 Mini only".into());
+        }
+        let beside = path.parent().ok_or("vision tower has no directory")?.join("config.json");
+        let vision = source_mlx::read_json(&beside)
+            .map_err(|_| "Inkling vision tower needs its checkpoint's config.json beside it")?["vision_config"]
+            .clone();
+        if vision["model_type"] != "inkling2_vision" {
+            return Err("vision tower config is not inkling2_vision".into());
+        }
+        config["vision_config"] = vision;
+        fs::write(&config_path, source_mlx::json_bytes(config.clone())?)?;
+        check(project, true, &config_path, &metadata_path, None)?;
+    } else if let Some(path) = &projector {
         if paths.contains(path) {
             return Err("vision projector is also a target file".into());
         }
@@ -208,12 +259,18 @@ pub fn prepare(
         fs::write(&config_path, source_mlx::json_bytes(config.clone())?)?;
         check(project, true, &config_path, &metadata_path, None)?;
     }
-    let draft = if let Some(path) = draft {
+    let inkling = family == "Inkling-2-Mini";
+    let path = if let Some(path) = draft {
         source(path)?
     } else {
         crate::model_install::cached_source_draft(&family)?
     };
-    if !draft.is_dir() {
+    let (draft, dspark) = if inkling {
+        inkling_local_draft(path)?
+    } else {
+        (Some(path), None)
+    };
+    if draft.as_ref().is_some_and(|d| !d.is_dir()) {
         return Err("DFlash2 draft must be a directory".into());
     }
     check(
@@ -221,7 +278,7 @@ pub fn prepare(
         projector.is_some(),
         &config_path,
         &metadata_path,
-        Some(&draft.join("config.json")),
+        draft.as_ref().map(|d| d.join("config.json")).as_deref(),
     )?;
     let mut files = BTreeMap::new();
     for path in &paths {
@@ -236,17 +293,27 @@ pub fn prepare(
         );
     }
     if let Some(path) = &projector {
-        files.insert("vision/mmproj.gguf".into(), path.clone());
+        let name = if tower {
+            format!("vision/{}", path.file_name().and_then(|s| s.to_str()).ok_or("invalid vision tower filename")?)
+        } else {
+            "vision/mmproj.gguf".into()
+        };
+        files.insert(name, path.clone());
     }
-    files.insert("draft/config.json".into(), draft.join("config.json"));
-    for name in source_mlx::shards(&draft, false, false)? {
-        files.insert(format!("draft/{name}"), draft.join(name));
+    if let Some(path) = &dspark {
+        files.insert("draft/mtp.safetensors".into(), path.clone());
     }
-    if draft.join("mask_embedding.safetensors").is_file() {
-        files.insert(
-            "draft/mask_embedding.safetensors".into(),
-            draft.join("mask_embedding.safetensors"),
-        );
+    if let Some(draft) = &draft {
+        files.insert("draft/config.json".into(), draft.join("config.json"));
+        for name in source_mlx::shards(draft, false, false)? {
+            files.insert(format!("draft/{name}"), draft.join(name));
+        }
+        if draft.join("mask_embedding.safetensors").is_file() {
+            files.insert(
+                "draft/mask_embedding.safetensors".into(),
+                draft.join("mask_embedding.safetensors"),
+            );
+        }
     }
     let mut derived = header.tokenizer_files()?;
     derived.insert("config.json".into(), source_mlx::json_bytes(config)?);
@@ -293,12 +360,27 @@ pub fn prepare(
     }
     let selection =
         json!({"target":target,"draft":draft,"mmproj":projector,"language_only":language_only});
-    let base = json!({"version":1,"model":target,"family":family,"target_format":"gguf","vision_format":if projector.is_some(){"gguf"}else{"none"},"metadata":key,"sources":{"target":{"repo":target,"revision":null},"draft":{"repo":draft,"revision":null}}});
+    let base = json!({"version":1,"model":target,"family":family,"target_format":"gguf","vision_format":if tower{"safetensors"}else if projector.is_some(){"gguf"}else{"none"},"metadata":key,"sources":{"target":{"repo":target,"revision":null},"draft":{"repo":draft.as_ref().or(dspark.as_ref()),"revision":null}}});
     source_mlx::publish(&store, selection, base, files)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inkling_accepts_a_single_draft_format() {
+        let dir = Stage::new(&std::env::temp_dir(), "inkling-draft-test").unwrap();
+        let path = dir.path().to_path_buf();
+        let mtp = path.join("mtp.safetensors");
+        let model = path.join("model.safetensors");
+        fs::write(&model, []).unwrap();
+        assert!(inkling_local_draft(path.clone()).is_err());
+        fs::write(path.join("config.json"), "{}").unwrap();
+        assert_eq!(inkling_local_draft(path.clone()).unwrap(), (Some(path.clone()), None));
+        fs::write(&mtp, []).unwrap();
+        assert!(inkling_local_draft(path.clone()).is_err());
+        fs::remove_file(model).unwrap();
+        assert_eq!(inkling_local_draft(path).unwrap(), (None, Some(mtp)));
+    }
     #[test]
     fn split_parts_are_ordered_and_missing_or_mixed_parts_refused() {
         let p = |n: &str| PathBuf::from(n);
@@ -313,5 +395,18 @@ mod tests {
         ] {
             assert!(ordered(names).is_err());
         }
+    }
+}
+#[cfg(test)]
+mod vision_kind_tests {
+    #[test]
+    fn inkling_tower_is_safetensors_and_other_projectors_are_gguf() {
+        let stage = crate::download::Stage::new(&std::env::temp_dir(), "vision-kind-test").unwrap();
+        let path = stage.path().join("config.json");
+        std::fs::write(&path, br#"{"vision_config":{"model_type":"inkling2_vision"}}"#).unwrap();
+        assert_eq!(super::vision_kind(true, &path), "safetensors");
+        assert_eq!(super::vision_kind(false, &path), "none");
+        std::fs::write(&path, br#"{"vision_config":{"patch_size":16}}"#).unwrap();
+        assert_eq!(super::vision_kind(true, &path), "gguf");
     }
 }

@@ -89,6 +89,19 @@ struct KvTierSnapshot final {
   uint32_t pendingPages = 0;
   uint32_t diskBlocks = 0;
   uint64_t diskBytes = 0;
+  // A KV disk slot, a state disk slot, and the state bytes one lane holds.
+  uint64_t kvSlotBytes = 0;
+  // KV writes started (persist copies, eviction demotions) or observed landing while the model was busy.
+  uint64_t kvPersistStartedWhileBusy = 0;
+  uint64_t kvEvictionStartedWhileBusy = 0;
+  uint64_t kvCopiesLandedWhileBusy = 0;
+  uint64_t stateSlotBytes = 0;
+  uint64_t laneStateBytes = 0;
+  uint64_t lastHourWrittenBytes = 0;
+  int64_t windowStartEpochSeconds = 0;
+  bool windowRestored = false;
+  uint64_t windowRestoredBytes = 0;
+  std::string windowPath;
 };
 
 // What a start took back from a persistent tier: the states and KV blocks
@@ -226,6 +239,41 @@ public:
   Cache &operator=(const Cache &) = delete;
 
   [[nodiscard]] bool persistent() const noexcept { return persistent_; }
+  // The quota's files' bytes written in the last hour (across processes with a persistent window).
+  [[nodiscard]] uint64_t lastHourWrittenBytes() const noexcept {
+    return diskBudget_ ? diskBudget_->lastHourWrittenBytes() : 0;
+  }
+  // For telemetry only: the state slot size and one lane's state bytes.
+  // A model that holds disk writes back while serving: `busy` (a request in a
+  // lane) for the invariant counters, `quiet` (idle past its hold-off) to gate
+  // persist copies.
+  void setModelActivity(std::function<bool()> busy, std::function<bool()> quiet) {
+    modelBusy_ = std::move(busy);
+    modelQuiet_ = std::move(quiet);
+  }
+  // A model that caps its host-memory states: `over` while above the cap; `trimmed(dropped, still_over)` after a trim.
+  void setHostStateCap(std::function<bool()> over, std::function<void(uint32_t, bool)> trimmed) {
+    hostOverCap_ = std::move(over);
+    hostTrimmed_ = std::move(trimmed);
+  }
+  // Drops the oldest RAM copies that already have a disk copy while the model is above its cap.
+  void trimHostStates() {
+    if (!hostOverCap_ || !hostOverCap_())
+      return;
+    uint32_t dropped = 0;
+    while (hostOverCap_()) {
+      const auto candidate = states_.diskCandidate(true);
+      if (!candidate || !states_.reclaim(candidate->id, StateCache::Unwritten::Keep).evicted)
+        break;
+      ++dropped;
+    }
+    if (hostTrimmed_)
+      hostTrimmed_(dropped, hostOverCap_());
+  }
+  void setStateGeometry(uint64_t stateSlotBytes, uint64_t laneStateBytes) noexcept {
+    stateSlotBytes_ = stateSlotBytes;
+    laneStateBytes_ = laneStateBytes;
+  }
   // Before the first request, takes back the restore points an earlier
   // process left in a persistent tier: each state whose block's chain is
   // whole, and that chain. Everything else stays behind, and once the files
@@ -583,14 +631,15 @@ private:
   void dropPoisoned();
   // A slot for a new KV copy, replacing older copies while the quota is full;
   // inUse when a state in use needs the copy.
-  [[nodiscard]] std::shared_ptr<KvDiskSlot> acquireDiskSlot(bool inUse);
+  [[nodiscard]] std::shared_ptr<KvDiskSlot>
+  acquireDiskSlot(bool inUse, std::span<const uint64_t> protectedChain = {});
   // Gives up one disk copy for a new copy, in use or not: the oldest
   // redundant one, KV or state, else the oldest that is the only copy, never
   // the KV of a state in RAM. A persistent tier gives up restore points
   // instead (dropOldestPoint). The only copy of a state in use, and the KV
   // it restores through, go only for a copy in use, and after every other.
   // False when the disk holds nothing the new copy may displace.
-  [[nodiscard]] bool freeDiskSpace(bool inUse);
+  [[nodiscard]] bool freeDiskSpace(bool inUse, std::span<const uint64_t> protectedChain = {});
   // In a persistent tier a redundant copy is what the next process takes
   // back, and the unit worth keeping is a restore point, a state and its
   // chain. A copy no state needs goes first (dropUnneededCopy), then the
@@ -599,7 +648,7 @@ private:
   // stays whole while a state needs it. The only copy of a state in use goes
   // only for a copy in use, and last. False when no state copy can go.
   [[nodiscard]] bool dropOldestPoint(bool inUse);
-  [[nodiscard]] bool dropUnneededCopy();
+  [[nodiscard]] bool dropUnneededCopy(std::span<const uint64_t> protectedChain);
   // A persistent tier's label for the block's disk copy.
   void labelKv(uint64_t block, const std::shared_ptr<KvDiskSlot> &slot);
   // Ordinary states below the block sit on exactly one of its branches.
@@ -626,6 +675,11 @@ private:
   KvTier *tier_;
   bool persistent_;
   CacheAdoption adoption_;
+  uint64_t stateSlotBytes_ = 0;
+  std::function<bool()> modelBusy_, modelQuiet_;
+  std::function<bool()> hostOverCap_;
+  std::function<void(uint32_t, bool)> hostTrimmed_;
+  uint64_t laneStateBytes_ = 0;
   std::shared_ptr<const model::DiskBudget> diskBudget_;
   CacheRecency recency_;
   KvCache kv_;

@@ -3,6 +3,7 @@
 
 // Parameter layouts shared by host dispatch code and Metal kernels.
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/Linear.h"
 #ifdef __METAL_VERSION__
 #include <metal_stdlib>
 #else
@@ -37,6 +38,10 @@
 inline constexpr uint32_t draft_dynamic_width(uint32_t hidden) {
   return JUSTFIT_DRAFT_CONVOLUTION_STAGES * JUSTFIT_DRAFT_CONVOLUTION_TAPS *
          (hidden / JUSTFIT_DRAFT_CONVOLUTION_GROUP);
+}
+inline constexpr uint32_t draft_dynamic_storage_width(uint32_t hidden) {
+  return (draft_dynamic_width(hidden) + JUSTFIT_AFFINE_TILE_ROWS - 1) /
+         JUSTFIT_AFFINE_TILE_ROWS * JUSTFIT_AFFINE_TILE_ROWS;
 }
 
 // The batched draft kernels' grids cover exactly the dispatch's lanes:

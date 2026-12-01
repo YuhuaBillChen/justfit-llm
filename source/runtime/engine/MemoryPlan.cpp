@@ -4,6 +4,7 @@
 #include "engine/Json.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -116,7 +117,6 @@ std::optional<std::string> ModelMemoryProfile::validationError() const {
   }
   if (!targetKvLayout.valid()) return "invalid_target_kv_layout";
   if (!footprint.targetWeightsBytes) return "target_weight_bytes_required";
-  if (!footprint.draftWeightsBytes) return "draft_weight_bytes_required";
   if (!footprint.runtime.laneStatePlannedAllocatedBytes) {
     return "lane_state_bytes_required";
   }
@@ -350,6 +350,16 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   if (breakdown.kvExtentPages) {
     breakdown.kvCapacityPages = static_cast<uint32_t>(
         budgetPages - budgetPages % breakdown.kvExtentPages);
+    // JUSTFIT_KV_RESERVE_EXTENTS=N (0..4): leave N whole extents of the budget
+    // out of the advertised capacity (planner margin; unset = 0).
+    static const uint64_t reserveExtents = [] {
+      const char *value = std::getenv("JUSTFIT_KV_RESERVE_EXTENTS");
+      const long n = value ? std::strtol(value, nullptr, 10) : 0;
+      return static_cast<uint64_t>(n < 0 ? 0 : n > 4 ? 4 : n);
+    }();
+    const uint64_t reserved = reserveExtents * breakdown.kvExtentPages;
+    if (reserved && breakdown.kvCapacityPages > reserved)
+      breakdown.kvCapacityPages -= static_cast<uint32_t>(reserved);
   }
 
   if (!checkedMultiply(breakdown.kvPageBytes, breakdown.kvExtentPages,

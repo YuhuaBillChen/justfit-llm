@@ -130,7 +130,8 @@ struct Layout final {
 
   [[nodiscard]] constexpr bool valid() const noexcept {
     return attentionLayers && kvHeads && headDimension && validFormat(format) &&
-      (format != Format::TQ4 || (kvHeads == 4 && headDimension == 256));
+      (format != Format::TQ4 || (kvHeads == 4 && headDimension == 256) ||
+       headDimension == 128); // Inkling's TQ4 kernels (kernels/shared/inkling.metal)
   }
   [[nodiscard]] constexpr uint32_t elementsPerScale() const noexcept {
     return format != Format::BFloat16 ? headDimension : 0;

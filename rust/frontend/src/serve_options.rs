@@ -380,8 +380,8 @@ fn context(value: &str) -> Result<String> {
     } else {
         value.parse()?
     };
-    if !(1..=262144).contains(&tokens) {
-        return Err("context must be a token count up to256K or auto".into());
+    if !(1..=1048576).contains(&tokens) {
+        return Err("context must be a token count up to the model limit (1M) or auto".into());
     }
     Ok(tokens.to_string())
 }

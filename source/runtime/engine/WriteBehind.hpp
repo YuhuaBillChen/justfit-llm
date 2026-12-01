@@ -20,6 +20,11 @@ struct WriteBehindSnapshot final {
   uint64_t unneeded = 0;
   // Points the tier could not keep.
   uint64_t refused = 0;
+  // Steps that found the point's state not writable yet (PersistStatus::Deferred).
+  uint64_t deferrals = 0;
+  // The hourly limit in force, and whether it holds writes back now.
+  uint64_t hourlyBytes = 0;
+  bool limited = false;
 };
 
 // Keeps a persistent tier's newest restore points on disk while they stay
@@ -35,7 +40,9 @@ class WriteBehind final {
 public:
   static constexpr double kDelayMilliseconds = 10'000.0;
   static constexpr uint32_t kMinimumTokens = 2048;
-  static constexpr uint64_t kHourlyBytes = uint64_t{128} << 30;
+  // 2.8 product default 4 GiB/h (the release candidate used 128 GiB/h).
+  // JUSTFIT_TEST_WRITE_BEHIND_HOURLY_BYTES still overrides it.
+  static constexpr uint64_t kHourlyBytes = uint64_t{4} << 30;
 
   explicit WriteBehind(Cache &cache, uint64_t hourlyBytes = kHourlyBytes);
   WriteBehind(const WriteBehind &) = delete;
@@ -77,6 +84,9 @@ private:
   bool limited_ = false;
   // The front point is due and waits for its writes, or the tier's, to land.
   bool stalled_ = false;
+  // A deferred point is looked at again this often, and next at this time.
+  static constexpr double kDeferMilliseconds = 1'000.0;
+  double deferredUntil_ = 0.0;
   WriteBehindSnapshot counters_;
 };
 

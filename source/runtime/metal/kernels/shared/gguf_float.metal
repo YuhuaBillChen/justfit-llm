@@ -24,21 +24,21 @@ constant constexpr uint kSplits = 16;
 // K part s of every fragment; simdgroup f then adds fragment f's parts in order, so a result depends neither on
 // the grid nor on the row count. Lane (fm, fn) holds x[row fm][k + fn, k + fn + 1] as A,
 // W[column fn, fn + 1][k + fm] as B and the destination [row fm][column fn, fn + 1] (sgmatrix::lane_map).
-template <typename T>
-inline void project(device const bfloat *input, device const float *weights, device T *output,
+template <typename T, typename W>
+inline void project(device const bfloat *input, device const W *weights, device T *output,
                     constant GgufFloatParams &p, uint2 tg, uint sg, uint lane, threadgroup float2 *parts) {
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint K = p.input_size, column = tg.x * 8 + l.fn, row0 = tg.y * kRows;
   const uint live = min(kRows, p.rows - row0);
   const uint steps = K / 8, first = sg * steps / kSplits, last = (sg + 1) * steps / kSplits;
-  device const float *w = weights + ulong(column) * K + l.fm;
+  device const W *w = weights + ulong(column) * K + l.fm;
   float2 acc[kFragments];
 #pragma unroll
   for (uint f = 0; f < kFragments; ++f) acc[f] = float2(0);
 #pragma unroll(4)
   for (uint step = first; step < last; ++step) {
     const uint k = step * 8;
-    const float2 b(w[k], w[K + k]);
+    const float2 b(static_cast<float>(w[k]), static_cast<float>(w[K + k]));
 #pragma unroll
     for (uint f = 0; f < kFragments; ++f) {
       if (f * 8 >= live) break;
@@ -66,17 +66,71 @@ inline void project(device const bfloat *input, device const float *weights, dev
 static_assert(gguf_float::kSplits >= gguf_float::kFragments, "simdgroup f reduces fragment f");
 
 // Grid (output_size / 8, ceil(rows / 32)), 32 kSplits threads.
-#define GGUF_FLOAT_KERNEL(Name, T)                                                                             \
-  kernel void Name(device const bfloat *input [[buffer(0)]], device const float *weights [[buffer(1)]],       \
+#define GGUF_FLOAT_KERNEL(Name, T, W)                                                                             \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const W *weights [[buffer(1)]],           \
                    device T *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],                 \
                    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],     \
                    uint lane [[thread_index_in_simdgroup]]) {                                                 \
     threadgroup float2 parts[gguf_float::kSplits * gguf_float::kFragments * 32];                              \
     gguf_float::project<T>(input, weights, output, p, tg, sg, lane, parts);                                   \
   }
-GGUF_FLOAT_KERNEL(gguf_float_bf16, bfloat)
-GGUF_FLOAT_KERNEL(gguf_float_f32, float)
+GGUF_FLOAT_KERNEL(gguf_float_bf16, bfloat, float)
+GGUF_FLOAT_KERNEL(gguf_float_f32, float, float)
+GGUF_FLOAT_KERNEL(gguf_float_f32_bw, float, bfloat)
 #undef GGUF_FLOAT_KERNEL
+
+// Short K (INKLING_FLOAT_SHORTK, input_size / 8 <= kSplits): gguf_float::project's sum without the K split. Simdgroup
+// sg owns output columns [8 (16 tg.x + sg), +8) of rows [32 tg.y, +32); per step one MMA from zero, added in step order.
+namespace gguf_float_sk {
+template <typename T>
+inline void project(device const bfloat *input, device const float *weights, device T *output,
+                    constant GgufFloatParams &p, uint2 tg, uint sg, uint lane) {
+  using namespace gguf_float;
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint K = p.input_size, group = tg.x * 16 + sg, row0 = tg.y * kRows;
+  if (group * 8 >= p.output_size) return;
+  const uint column = group * 8 + l.fn, live = min(kRows, p.rows - row0), steps = K / 8;
+  device const float *w = weights + ulong(column) * K + l.fm;
+  float2 total[kFragments];
+#pragma unroll
+  for (uint f = 0; f < kFragments; ++f) total[f] = float2(0);
+  for (uint step = 0; step < steps; ++step) {
+    const uint k = step * 8;
+    const float2 b(w[k], w[K + k]);
+#pragma unroll
+    for (uint f = 0; f < kFragments; ++f) {
+      if (f * 8 >= live) break;
+      const uint row = f * 8 + l.fm;
+      const float2 a = row < live
+          ? float2(*reinterpret_cast<device const bfloat2 *>(input + ulong(row0 + row) * K + k + l.fn))
+          : float2(0);
+      float2 part = float2(0);
+      sgmatrix::mma_acc<float>(part, a, b);
+      total[f] += part;
+    }
+  }
+#pragma unroll
+  for (uint f = 0; f < kFragments; ++f) {
+    const uint row = f * 8 + l.fm;
+    if (f * 8 >= live || row >= live) continue;
+    device T *out = output + ulong(row0 + row) * p.out_stride + p.out_offset + column;
+    out[0] = T(total[f].x);
+    out[1] = T(total[f].y);
+  }
+}
+} // namespace gguf_float_sk
+
+// Grid (ceil(output_size / 128), ceil(rows / 32)), 512 threads.
+#define GGUF_FLOAT_SK_KERNEL(Name, T)                                                                             \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const float *weights [[buffer(1)]],       \
+                   device T *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],                 \
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],     \
+                   uint lane [[thread_index_in_simdgroup]]) {                                                 \
+    gguf_float_sk::project<T>(input, weights, output, p, tg, sg, lane);                                       \
+  }
+GGUF_FLOAT_SK_KERNEL(gguf_float_sk_bf16, bfloat)
+GGUF_FLOAT_SK_KERNEL(gguf_float_sk_f32, float)
+#undef GGUF_FLOAT_SK_KERNEL
 
 // The same projections on the neural accelerator (ops::FloatTile::NeuralAccelerator), whose matmul takes bf16
 // operands: each F32 weight is split into three bf16 parts, its leading 8 significant bits, the next 8 and the last 8,
@@ -198,3 +252,96 @@ static_assert(gguf_float_na::kStep % gguf_float_na::kPerThread == 0 && gguf_floa
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16, bfloat)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32, float)
 #undef GGUF_FLOAT_NA_KERNEL
+
+// Prefill FP32 simdgroup_matrix projection with NO K-split and NO barrier:
+// 4 simdgroups (2x2 layout), each simdgroup computes (8*Rm) rows x (8*Cn) cols.
+// Exact FP32 sequential K accumulation (no BF16 weight rounding, higher precision than 16-split).
+namespace gguf_float_pf {
+template <typename T, uint Rm, uint Cn>
+inline void project(device const bfloat *input, device const float *weights, device T *output,
+                    constant GgufFloatParams &p, uint2 tg, uint sg, uint lane) {
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint sg_r = sg & 1u, sg_c = sg >> 1;
+  const uint row0 = tg.y * (16u * Rm) + sg_r * (8u * Rm);
+  const uint col0 = tg.x * (16u * Cn) + sg_c * (8u * Cn);
+  if (row0 >= p.rows || col0 >= p.output_size) return;
+  const uint K = p.input_size, steps = K / 8u;
+  const uint live_r = min(8u * Rm, p.rows - row0);
+  const uint live_c = min(8u * Cn, p.output_size - col0);
+  float2 acc[Rm][Cn];
+#pragma unroll
+  for (uint r = 0; r < Rm; ++r)
+#pragma unroll
+    for (uint c = 0; c < Cn; ++c)
+      acc[r][c] = float2(0.0f);
+  const ulong wbase = ulong(col0 + l.fn) * K + l.fm;
+  const ulong xbase = ulong(row0 + l.fm) * K + l.fn;
+  bool r_live[Rm], c_live[Cn];
+#pragma unroll
+  for (uint r = 0; r < Rm; ++r) r_live[r] = (r * 8u + l.fm) < live_r;
+#pragma unroll
+  for (uint c = 0; c < Cn; ++c) c_live[c] = (c * 8u + l.fn) < live_c;
+  for (uint step = 0; step < steps; ++step) {
+    const uint k = step * 8u;
+    float2 b[Cn];
+#pragma unroll
+    for (uint c = 0; c < Cn; ++c) {
+      if (c_live[c]) {
+        device const float *wc = weights + wbase + ulong(c * 8u) * K + k;
+        b[c] = float2(wc[0], wc[K]);
+      } else {
+        b[c] = float2(0.0f);
+      }
+    }
+#pragma unroll
+    for (uint r = 0; r < Rm; ++r) {
+      const float2 a = r_live[r]
+          ? float2(*reinterpret_cast<device const bfloat2 *>(input + xbase + ulong(r * 8u) * K + k))
+          : float2(0.0f);
+#pragma unroll
+      for (uint c = 0; c < Cn; ++c)
+        sgmatrix::mma_acc<float>(acc[r][c], a, b[c]);
+    }
+  }
+#pragma unroll
+  for (uint r = 0; r < Rm; ++r) {
+    if (!r_live[r]) continue;
+    const uint row = row0 + r * 8u + l.fm;
+#pragma unroll
+    for (uint c = 0; c < Cn; ++c) {
+      if (!c_live[c]) continue;
+      const uint col = col0 + c * 8u + l.fn;
+      device T *out = output + ulong(row) * p.out_stride + p.out_offset + col;
+      out[0] = T(acc[r][c].x);
+      out[1] = T(acc[r][c].y);
+    }
+  }
+}
+} // namespace gguf_float_pf
+
+// 4x2 per SG -> 64 rows x 32 cols per 128-thread TG (16 acc regs/thread)
+kernel void gguf_float_pf32_f32(device const bfloat *input [[buffer(0)]], device const float *weights [[buffer(1)]],
+                                device float *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],
+                                uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+  gguf_float_pf::project<float, 4, 2>(input, weights, output, p, tg, sg, lane);
+}
+kernel void gguf_float_pf32_bf16(device const bfloat *input [[buffer(0)]], device const float *weights [[buffer(1)]],
+                                 device bfloat *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],
+                                 uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  gguf_float_pf::project<bfloat, 4, 2>(input, weights, output, p, tg, sg, lane);
+}
+// 4x4 per SG -> 64 rows x 64 cols per 128-thread TG (32 acc regs/thread)
+kernel void gguf_float_pf64_f32(device const bfloat *input [[buffer(0)]], device const float *weights [[buffer(1)]],
+                                device float *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],
+                                uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+  gguf_float_pf::project<float, 4, 4>(input, weights, output, p, tg, sg, lane);
+}
+kernel void gguf_float_pf64_bf16(device const bfloat *input [[buffer(0)]], device const float *weights [[buffer(1)]],
+                                 device bfloat *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],
+                                 uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+  gguf_float_pf::project<bfloat, 4, 4>(input, weights, output, p, tg, sg, lane);
+}

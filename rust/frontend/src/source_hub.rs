@@ -226,7 +226,10 @@ impl Repository {
             walk(&snapshot, &snapshot, &mut paths)?;
             // An interrupted download leaves an empty or partial snapshot:
             // skip it so that a complete copy in another root is still found.
-            if !complete_snapshot(&snapshot, &paths) {
+            // Inkling's vision tower is fetched as config.json and its one pinned shard.
+            let tower = id == install::INKLING_VISION
+                && [ "config.json", install::INKLING_VISION_SHARD ].iter().all(|n| paths.iter().any(|(p, _)| p == n));
+            if !tower && !complete_snapshot(&snapshot, &paths) {
                 continue;
             }
             let mut files = BTreeMap::new();
@@ -508,12 +511,12 @@ fn native_family(
     metadata: Option<&Path>,
     draft: Option<&Path>,
 ) -> Result<String> {
-    let vision = if !vision {
-        "none"
-    } else if format == "gguf" {
-        "gguf"
-    } else {
+    let vision = if format == "gguf" {
+        crate::source_gguf::vision_kind(vision, config)
+    } else if vision {
         "safetensors"
+    } else {
+        "none"
     };
     let mut command = std::process::Command::new(project.join("source/build/justfit-engine"));
     command.args(["model-check", format, vision]).arg(config);
@@ -534,7 +537,7 @@ fn native_family(
     let value: Value = serde_json::from_slice(&output.stdout)?;
     Ok(value["family"]
         .as_str()
-        .filter(|f| matches!(*f, "Qwen3.8-27B" | "Qwen3.6-35B-A3B"))
+        .filter(|f| matches!(*f, "Qwen3.8-27B" | "Qwen3.6-35B-A3B" | "Inkling-2-Mini"))
         .ok_or("no known draft for source family")?
         .into())
 }
@@ -626,7 +629,25 @@ pub fn resolve(
         metadata_path.as_deref(),
         None,
     )?;
-    let projector = if !language_only && !mlx {
+    // Inkling's GGUF carries no vision tensors: its tower is shard 4 of the MLX
+    // checkpoint, pinned, with that checkpoint's config beside it.
+    let tower_repo = if !language_only && !mlx && family == "Inkling-2-Mini" {
+        let tower = Repository::open(project, install::INKLING_VISION, install::INKLING_VISION_REVISION)?;
+        let entry = tower.files.get(install::INKLING_VISION_SHARD).ok_or("Inkling vision repository has no tower shard")?;
+        if entry.digest != install::INKLING_VISION_SHA256 {
+            return Err("Inkling vision tower does not match its pinned SHA-256".into());
+        }
+        Some(tower)
+    } else {
+        None
+    };
+    let projector = if let Some(tower) = &tower_repo {
+        let vision = source_mlx::read_json(&tower.file("config.json")?)?["vision_config"].clone();
+        let mut config = source_mlx::read_json(&config_path)?;
+        config["vision_config"] = vision;
+        fs::write(&config_path, source_mlx::json_bytes(config)?)?;
+        Some(tower.snapshot.join(install::INKLING_VISION_SHARD))
+    } else if !language_only && !mlx {
         let mut candidates = vec![];
         for name in repo.files.keys().filter(|n| {
             !n.contains('/') && n.ends_with(".gguf") && n.to_lowercase().contains("mmproj")
@@ -664,20 +685,42 @@ pub fn resolve(
     } else {
         None
     };
+    // Inkling's default draft is DFlash2; `--draft-model thinkingmachines/Inkling-2-Mini`
+    // selects DSpark (only mtp.safetensors of that repository) as the fallback.
+    let inkling = family == "Inkling-2-Mini";
     let default = match family.as_str() {
         "Qwen3.8-27B" => install::DEFAULT_DRAFT,
         "Qwen3.6-35B-A3B" => "incoai/Qwen3.6-35B-A3B-DFlash2",
+        "Inkling-2-Mini" => install::INKLING_DFLASH2,
         _ => return Err("no known source draft".into()),
     };
     let local = draft.map(install::local_spec).transpose()?;
-    let draft_revision=if draft.is_none() && default==install::DEFAULT_DRAFT {install::DEFAULT_DRAFT_REVISION}else{"main"};
-    let draft_repo = if local.as_ref().is_some_and(|p| p.is_dir()) {
+    let chosen = draft.unwrap_or(default);
+    let draft_revision = if chosen == install::DEFAULT_DRAFT && draft.is_none() {
+        install::DEFAULT_DRAFT_REVISION
+    } else if inkling && chosen == install::INKLING_DFLASH2 {
+        install::INKLING_DFLASH2_REVISION
+    } else if inkling && chosen == install::INKLING_DSPARK {
+        install::INKLING_DSPARK_REVISION
+    } else {
+        "main"
+    };
+    let draft_repo = if local.as_ref().is_some_and(|p| p.is_dir() || (inkling && p.is_file())) {
         None
     } else {
         Some(Repository::open(project, draft.unwrap_or(default), draft_revision)?)
     };
+    // An Inkling draft repository with mtp.safetensors is DSpark; otherwise DFlash2.
+    let dspark = inkling && draft_repo.as_ref().is_some_and(|r| r.files.contains_key("mtp.safetensors") && !r.files.contains_key("model.safetensors"));
     let draft_path = if let Some(repo) = &draft_repo {
-        repo.file("config.json")?;
+        if !dspark {
+            repo.file("config.json")?;
+            if repo.id == install::INKLING_DFLASH2
+                && repo.files.get("model.safetensors").map(|e| e.digest.as_str()) != Some(install::INKLING_DFLASH2_SHA256)
+            {
+                return Err("Inkling DFlash2 draft does not match its pinned SHA-256".into());
+            }
+        }
         repo.snapshot.clone()
     } else {
         local.unwrap()
@@ -688,22 +731,31 @@ pub fn resolve(
         !language_only,
         &config_path,
         metadata_path.as_deref(),
-        Some(&draft_path.join("config.json")),
+        if dspark { None } else { Some(draft_path.join("config.json")) }.as_deref(),
     )?;
     // No weight transfer precedes target/vision/draft configuration acceptance.
     repo.pin(project)?;
     if let Some(repo) = &draft_repo {
         repo.pin(project)?;
     }
+    if let Some(tower) = &tower_repo {
+        tower.pin(project)?;
+        tower.file("config.json")?;
+        tower.file(install::INKLING_VISION_SHARD)?;
+    }
     for name in &required {
         repo.file(name)?;
     }
     if let Some(repo) = &draft_repo {
-        for name in checkpoint(repo, true)? {
-            repo.file(&name)?;
-        }
-        if repo.files.contains_key("mask_embedding.safetensors") {
-            repo.file("mask_embedding.safetensors")?;
+        if dspark {
+            repo.file("mtp.safetensors")?;
+        } else {
+            for name in checkpoint(repo, true)? {
+                repo.file(&name)?;
+            }
+            if repo.files.contains_key("mask_embedding.safetensors") {
+                repo.file("mask_embedding.safetensors")?;
+            }
         }
     }
     let prepared = source_mlx::prepare_local(
@@ -718,6 +770,9 @@ pub fn resolve(
     base["sources"]["target"] = json!({"repo":id,"revision":repo.commit});
     if let Some(draft) = &draft_repo {
         base["sources"]["draft"] = json!({"repo":draft.id,"revision":draft.commit});
+    }
+    if let Some(tower) = &tower_repo {
+        base["sources"]["vision"] = json!({"repo":tower.id,"revision":tower.commit});
     }
     let files = base["files"]
         .as_object()
@@ -736,6 +791,9 @@ pub fn resolve(
     repo.finish(revision)?;
     if let Some(draft) = draft_repo {
         draft.finish(draft_revision)?;
+    }
+    if let Some(tower) = tower_repo {
+        tower.finish(install::INKLING_VISION_REVISION)?;
     }
     Ok(model)
 }
@@ -949,6 +1007,16 @@ mod digest_tests {
   assert!(Repository::cached("o/m","main",&[partial.clone()]).is_err());
   let repo=Repository::cached("o/m","main",&[empty,partial,full.clone()]).unwrap();assert_eq!(repo.root,full);
   assert!(Repository::cached("o/m","main",&[gguf]).is_ok());
+ }
+ #[test]fn inkling_vision_tower_cached_as_config_and_its_shard_is_complete_offline(){
+  // `justfit serve` downloads only config.json and the pinned shard of the MLX checkpoint.
+  let stage=Stage::new(&std::env::temp_dir().canonicalize().unwrap(),"source-tower-test").unwrap();
+  let tower=cached_root(stage.path(),"tower",&[("config.json",b"{}"),(install::INKLING_VISION_SHARD,b"w")]);
+  assert!(Repository::cached(install::INKLING_VISION,"main",&[tower.clone()]).is_ok());
+  // The same partial snapshot of any other repository is still an interrupted download.
+  assert!(Repository::cached("o/m","main",&[tower]).is_err());
+  let config_only=cached_root(stage.path(),"config-only",&[("config.json",b"{}")]);
+  assert!(Repository::cached(install::INKLING_VISION,"main",&[config_only]).is_err());
  }
  #[test]fn transient_errors_are_retried_and_permanent_ones_are_not(){
   for m in ["HTTPS download failed: timed out","download HTTP status 503","download HTTP status 429","HTTPS body read failed"]{assert!(download::transient(m),"{m}");}

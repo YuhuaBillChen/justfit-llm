@@ -26,7 +26,7 @@ void requireLayout(const DFlashDraftLayout &layout) {
     throw WeightStoreError("draft selector kernels are compiled for rank " +
                            std::to_string(JUSTFIT_DRAFT_SELECTOR_RANK));
   }
-  validateQ4Layout(layout.dynamicSize, layout.hiddenSize);
+  validateQ4Layout(layout.dynamicStorageWidth(), layout.hiddenSize);
   validateQ4Layout(layout.qkvSize, layout.hiddenSize);
   validateQ4Layout(layout.hiddenSize, layout.attentionSize);
   validateQ4Layout(layout.intermediateSize, layout.hiddenSize);
@@ -97,9 +97,10 @@ DFlashDraftRing::~DFlashDraftRing() {
 
 DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
                          metal::MetalBackend &backend,
-                         const ops::ExecutionPlans &operators)
+                         const ops::ExecutionPlans &operators, uint32_t logitStride,
+                         uint32_t validTokens, float softcap)
     : weights_(weights), backend_(backend), operators_(operators),
-      selector_(weights.layout.vocabularySize),
+      selector_(logitStride ? logitStride : weights.layout.vocabularySize, validTokens, softcap),
       contextKvProjections_(contextKvRows(backend, weights)) {}
 
 void DFlashDraft::addSelection(
@@ -316,7 +317,7 @@ DFlashDraftWeights readDraft(metal::MetalBackend &backend, Files &files,
     layer.attentionConvolution =
         file.section(convolutionBytes, "attention-convolution");
     layer.attentionDynamic = readAffineProjection(
-        file, layout.dynamicSize, layout.hiddenSize,
+        file, layout.dynamicStorageWidth(), layout.hiddenSize,
         "attention-dynamic");
     layer.qkvProjection = readAffineProjection(
         file, layout.qkvSize, layout.hiddenSize, "qkv");
@@ -329,7 +330,7 @@ DFlashDraftWeights readDraft(metal::MetalBackend &backend, Files &files,
         readNorm(file, layout.hiddenSize, false, "post-attention-norm");
     layer.mlpConvolution = file.section(convolutionBytes, "mlp-convolution");
     layer.mlpDynamic = readAffineProjection(
-        file, layout.dynamicSize, layout.hiddenSize, "mlp-dynamic");
+        file, layout.dynamicStorageWidth(), layout.hiddenSize, "mlp-dynamic");
     layer.gateProjection = readAffineProjection(
         file, layout.intermediateSize, layout.hiddenSize, "mlp-gate");
     layer.upProjection = readAffineProjection(
