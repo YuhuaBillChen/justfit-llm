@@ -3017,13 +3017,15 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.lookupHistory.assign(request.prompt.begin(),request.prompt.end());
   entry.promptTokens = static_cast<uint32_t>(request.prompt.size());
   entry.maxNewTokens = request.maxNewTokens;
-  entry.thinkingBudget = {request.thinkingBudgetTokens, request.thinkingEndTokenId, false};
+  entry.thinkingBudget = {.budget = request.thinkingBudgetTokens, .endToken = request.thinkingEndTokenId, .closed = false,
+                         .loop = (request.flags & RequestThinkingLoopDetect) != 0};
   if ((entry.thinkingBudget.budget &&
        (uint64_t{entry.thinkingBudget.budget} + 1 >= entry.maxNewTokens ||
         !entry.thinkingBudget.endToken ||
         entry.thinkingBudget.endToken >= impl_->geometry.target.vocabularySize ||
         !request.scoreTokens.empty())) ||
-      (!entry.thinkingBudget.budget && entry.thinkingBudget.endToken)) {
+      (!entry.thinkingBudget.budget && entry.thinkingBudget.endToken && !entry.thinkingBudget.loop) ||
+      (entry.thinkingBudget.loop && (!entry.thinkingBudget.endToken || entry.thinkingBudget.endToken >= impl_->geometry.target.vocabularySize))) {
     throw std::invalid_argument("invalid thinking budget or end token");
   }
   entry.sampling = request.sampling;

@@ -4,7 +4,7 @@ name: Publish JustFit
 # the wheel's pinned manifest, takes the wheel attached to the GitHub Release,
 # verifies its SHA-256 and uploads it with PyPI trusted publishing.
 # Run it from the release tag (Actions > Publish JustFit > Use workflow from
-# tag v2.8.0) after the GitHub Release with the wheel exists.
+# tag v2.8.1) after the GitHub Release with the wheel exists.
 on:
   workflow_dispatch:
     inputs:
@@ -17,9 +17,9 @@ on:
 permissions:
   contents: read
 env:
-  VERSION: 2.8.0
-  WHEEL: justfit_llm-2.8.0-py3-none-macosx_26_0_arm64.whl
-  WHEEL_SHA256: c7dc495dfd20a99ea4b46f09c3b5781f2a00bf1482db37c76bc137c77e63bcef
+  VERSION: 2.8.1
+  WHEEL: justfit_llm-2.8.1-py3-none-macosx_26_0_arm64.whl
+  WHEEL_SHA256: 03913d070fe7494d9ca119e32ea92a7399722f34a639b77545a9a073be24af24
 jobs:
   verify:
     runs-on: ubuntu-24.04
@@ -46,13 +46,16 @@ jobs:
           python3 - <<'PYCODE'
           import hashlib, json, os, zipfile
           wheel = zipfile.ZipFile('dist/' + os.environ['WHEEL'])
-          root = 'justfit_llm-2.8.0.data/data/share/justfit-llm/'
+          root = 'justfit_llm-2.8.1.data/data/share/justfit-llm/'
           shipped = json.loads(wheel.read(root + 'package-manifest.json'))
           assert shipped == json.load(open('package-manifest.json')), 'package-manifest.json differs from the wheel'
+          assert 'README.md' not in shipped, 'README.md must not be pinned'
           checked = 0
           for name, digest in shipped.items():
               assert hashlib.sha256(wheel.read(root + name)).hexdigest() == digest, name
-              if name in ('bin/justfit', 'README.md'):
+              # bin/justfit is built, not in the repository; README.md is not pinned at all (documentation can
+              # change after a release without a new wheel).
+              if name == 'bin/justfit':
                   continue
               assert hashlib.sha256(open(name, 'rb').read()).hexdigest() == digest, name
               checked += 1

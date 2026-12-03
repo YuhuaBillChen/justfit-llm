@@ -399,7 +399,12 @@ mod tests {
         for v in ["-1", "nan", "inf", "0"] {
             assert!(duration(v, false).is_err());
         }
-        assert!(context("257K").is_err());
+        // 2.8: --max-context accepts up to the model maximum, 1,048,576 tokens (the memory planner caps the served
+        // context, e.g. 491,505 on a 24 GB Mac); 2.7's 256K limit is gone.
+        assert_eq!(context("491505").unwrap(), "491505");
+        assert_eq!(context("1024K").unwrap(), "1048576");
+        assert!(context("1025K").is_err());
+        assert!(context("0").is_err());
     }
     #[test]
     fn secret_and_repeated_access_options_are_preserved_and_redacted_in_plans() {

@@ -22,6 +22,8 @@ impl Fixture {
 impl Drop for Fixture { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 
 fn u32_at(payload: &[u8], offset: usize) -> u32 { u32::from_le_bytes(payload[offset..offset + 4].try_into().unwrap()) }
+fn flags(payload: &[u8]) -> u32 { u32_at(payload, 82) }
+const LOOP_DETECT: u32 = 1 << 4;
 fn tokens(payload: &[u8]) -> Vec<u32> { payload[94..].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() }
 
 #[test]
@@ -33,11 +35,12 @@ fn inkling_thinking_budget_unset_zero_and_positive() {
         if let Some(n) = budget { b["thinking_budget"] = json!(n); }
         b
     };
-    // Unset: the prompt alone, thinking open, no budget (0,0).
+    // Unset: the prompt alone, thinking open, no budget; 2.8.1: loop detection (default on) carries the close token.
     let unset = front.generation(&body(None), 1, false).unwrap();
     assert!(unset.thinking);
     assert_eq!(tokens(&unset.frame.payload), vec![1, 1]);
-    assert_eq!((u32_at(&unset.frame.payload, 86), u32_at(&unset.frame.payload, 90)), (0, 0));
+    assert_eq!((u32_at(&unset.frame.payload, 86), u32_at(&unset.frame.payload, 90)), (0, 5));
+    assert_ne!(flags(&unset.frame.payload) & LOOP_DETECT, 0);
     // null is the same as unset, byte for byte.
     let mut null = body(None); null["thinking_budget"] = json!(null);
     assert_eq!(front.generation(&null, 1, false).unwrap().frame.payload, unset.frame.payload);
@@ -46,12 +49,15 @@ fn inkling_thinking_budget_unset_zero_and_positive() {
     assert!(!zero.thinking);
     assert_eq!(tokens(&zero.frame.payload), vec![1, 1, 2, 3]);
     assert_eq!((u32_at(&zero.frame.payload, 86), u32_at(&zero.frame.payload, 90)), (0, 0));
+    assert_eq!(flags(&zero.frame.payload) & LOOP_DETECT, 0); // no thinking, nothing to watch
     // Positive: prompt unchanged, budget with <|end_message|> as the forced close.
     let positive = front.generation(&body(Some(8)), 1, false).unwrap();
     assert!(positive.thinking);
     assert_eq!(tokens(&positive.frame.payload), vec![1, 1]);
     assert_eq!((u32_at(&positive.frame.payload, 86), u32_at(&positive.frame.payload, 90)), (8, 5));
+    assert_ne!(flags(&positive.frame.payload) & LOOP_DETECT, 0);
     // Raw completions never prefill.
     let raw = front.generation(&json!({"prompt":"hello","max_tokens":4,"thinking_budget":0,"seed":0}), 1, true).unwrap();
     assert_eq!(tokens(&raw.frame.payload), vec![1]);
+    assert_eq!(flags(&raw.frame.payload) & LOOP_DETECT, 0);
 }

@@ -35,6 +35,7 @@ using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights>;
 
 // Allocated weight bytes of an Inkling model (InklingRuntime.cpp).
 [[nodiscard]] uint64_t inklingWeightBytes(const inkling::InklingCore &core) noexcept;
+[[nodiscard]] uint64_t inklingReleasedBytes(const inkling::InklingCore &core) noexcept;
 // One lane's serialized state (StateTrans) and the geometry a disk copy of it
 // depends on, for the state slot size and the persistent-cache namespace.
 [[nodiscard]] uint64_t inklingStateBytes(const inkling::InklingCore &core, kv::Format format) noexcept;

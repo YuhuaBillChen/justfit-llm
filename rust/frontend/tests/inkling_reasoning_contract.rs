@@ -18,7 +18,9 @@ SCRIPTS = {10: [6,5,2,4,7,7,5],                 # after a thinking_budget 0 pref
            12: [2,4,7,5,2,3,6,5],                # thinks, answers (no second thinking message)
            15: [6,5,2,4,7,5,2,3,6,5],            # after a thinking_budget 0 prefill: answer, think, answer again
            16: [6,5,2,13,14,5],                  # after a thinking_budget 0 prefill: answer, then a tool call
-           17: [6,5,2,4,7,5,2,13,14,5]}          # after a thinking_budget 0 prefill: answer, think, then a tool call
+           17: [6,5,2,4,7,5,2,13,14,5],          # after a thinking_budget 0 prefill: answer, think, then a tool call
+           18: [6,5,2,3,9,5],                    # after a thinking_budget 0 prefill: answer, then a second text message
+           19: [2,4,7,5,2,4] + [7,9]*150 + [5,2,3,6,5]}  # thinks, then a second thinking message that loops, then answers
 while True:
     h = sys.stdin.buffer.read(16)
     if not h: break
@@ -38,7 +40,7 @@ fn server() -> Server {
     let dir = std::env::temp_dir().join(format!("justfit-inkling-reasoning-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir(&dir).unwrap();
     let special = |id: u32, content: &str| json!({"id":id,"content":content,"single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true});
-    let names = ["[UNK]","hello","<|message_model|>","<|content_text|>","<|content_thinking|>","<|end_message|>","answer","more","<|content_model_end_sampling|>","again","s10","s11","s12","<|content_invoke_tool_json|>","{\"name\":\"f\",\"args\":{\"x\":1}}","s13","s15","s17"];
+    let names = ["[UNK]","hello","<|message_model|>","<|content_text|>","<|content_thinking|>","<|end_message|>","answer","more","<|content_model_end_sampling|>","again","s10","s11","s12","<|content_invoke_tool_json|>","{\"name\":\"f\",\"args\":{\"x\":1}}","s13","s15","s17","s18","s19"];
     let vocab: serde_json::Map<String, Value> = names.iter().enumerate().map(|(i, n)| (n.to_string(), json!(i))).collect();
     let added: Vec<Value> = [2, 3, 4, 5, 8, 13].iter().map(|&i| special(i, names[i as usize])).collect();
     std::fs::write(dir.join("tokenizer.json"), json!({"version":"1.0","truncation":null,"padding":null,"added_tokens":added,
@@ -191,6 +193,58 @@ fn thinking_budget_zero_ends_the_turn_at_a_second_answer() {
             (m["content"].as_str().unwrap_or("").into(), m["reasoning_content"].as_str().unwrap_or("").into(), v["choices"][0]["finish_reason"].as_str().unwrap().into())
         };
         assert_eq!((content.trim(), reasoning.trim(), finish.as_str()), ("answer", "more", "stop"), "stream={stream}: {text}");
+    }
+}
+/// Explicit thinking_budget 0: a second text message that follows the answer directly (no thinking in between) is a
+/// continuation the user asked for ("answer, then a follow-up"); measured on M4 (2.8.1 tb0 probe) none of these were
+/// repeats, and in one the first message was leaked reasoning and the second the real answer. It is kept as content.
+#[test]
+fn thinking_budget_zero_keeps_a_second_text_message_without_thinking() {
+    let s = server();
+    for stream in [false, true] {
+        let body = json!({"model":"model","messages":[{"role":"user","content":"s18"}],"max_tokens":64,"thinking_budget":0,"stream":stream});
+        let text = post(s.port, &body);
+        let (content, reasoning, finish) = if stream {
+            let chunks = sse(&text);
+            let d = |k: &str| chunks.iter().filter_map(|c| c["choices"].get(0)).filter_map(|c| c["delta"][k].as_str()).collect::<String>();
+            let finish = chunks.iter().filter_map(|c| c["choices"].get(0)).filter_map(|c| c["finish_reason"].as_str()).last().unwrap_or("").to_string();
+            (d("content"), d("reasoning_content"), finish)
+        } else {
+            let v: Value = serde_json::from_str(text.trim()).unwrap();
+            let m = &v["choices"][0]["message"];
+            (m["content"].as_str().unwrap_or("").into(), m["reasoning_content"].as_str().unwrap_or("").into(), v["choices"][0]["finish_reason"].as_str().unwrap().into())
+        };
+        // The two messages read as two paragraphs, not "answeragain".
+        assert!(content.contains("answer\n\n") && content.trim_end().ends_with("again"), "stream={stream}: {content:?}");
+        assert_eq!((reasoning.trim(), finish.as_str()), ("", "stop"), "stream={stream}: {text}");
+    }
+}
+/// 2.8.1 loop detection, second stage: the engine watches the first thinking message (and closes it on a loop); a
+/// later thinking message is watched here, from a fresh window, and a loop in it ends the turn: finish_reason length,
+/// usage.loop_detected. A later thinking message that does not loop is untouched (script 11 above).
+#[test]
+fn a_looping_second_thinking_message_ends_with_length_and_loop_detected() {
+    let s = server();
+    for stream in [false, true] {
+        let mut body = json!({"model":"model","messages":[{"role":"user","content":"s19"}],"max_tokens":512,"stream":stream});
+        if stream { body["stream_options"] = json!({"include_usage":true}); }
+        let text = post(s.port, &body);
+        let (content, reasoning, finish, usage) = if stream {
+            let chunks = sse(&text);
+            let d = |k: &str| chunks.iter().filter_map(|c| c["choices"].get(0)).filter_map(|c| c["delta"][k].as_str()).collect::<String>();
+            let finish = chunks.iter().filter_map(|c| c["choices"].get(0)).filter_map(|c| c["finish_reason"].as_str()).last().unwrap_or("").to_string();
+            let usage = chunks.iter().find_map(|c| c.get("usage").cloned()).unwrap_or(Value::Null);
+            (d("content"), d("reasoning_content"), finish, usage)
+        } else {
+            let v: Value = serde_json::from_str(text.trim()).unwrap();
+            let m = &v["choices"][0]["message"];
+            (m["content"].as_str().unwrap_or("").into(), m["reasoning_content"].as_str().unwrap_or("").into(),
+             v["choices"][0]["finish_reason"].as_str().unwrap().into(), v["usage"].clone())
+        };
+        assert_eq!(finish, "length", "stream={stream}: {text}");
+        assert_eq!(usage["loop_detected"], true, "stream={stream}: {usage}");
+        assert!(content.trim().is_empty() && reasoning.contains("more") && reasoning.contains("again"), "stream={stream}: {content:?}");
+        assert!(usage["completion_tokens"].as_u64().unwrap() < 300, "cut inside the loop: {usage}");
     }
 }
 #[test]

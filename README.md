@@ -4,12 +4,12 @@
     <img src="docs/assets/justfit-banner.svg" alt="JustFit — long-context LLM serving on Apple silicon" width="100%">
   </picture>
 
-  [![Version](https://img.shields.io/badge/version-2.8.0-087f78)](CHANGELOG.md)
+  [![Version](https://img.shields.io/badge/version-2.8.1-087f78)](CHANGELOG.md)
   [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-246a96)](LICENSE)
   [![Apple silicon](https://img.shields.io/badge/platform-Apple%20silicon-526b81)](#install)
 </div>
 
-# JustFit 2.8.0
+# JustFit 2.8.1
 
 **Half a million tokens of context on a 24 GB Mac.**
 
@@ -22,7 +22,7 @@ inference time.
 ## Install
 
 ```bash
-python3 -m venv ~/.justfit && ~/.justfit/bin/pip install justfit-llm==2.8.0
+python3 -m venv ~/.justfit && ~/.justfit/bin/pip install justfit-llm==2.8.1
 ~/.justfit/bin/justfit doctor
 ~/.justfit/bin/justfit serve
 ```
@@ -95,28 +95,32 @@ release notes), or send `"thinking_budget": 0`. See
 [docs/clients.md](docs/clients.md) for per-client settings and what a local
 server does with hosted tools such as web search.
 
-## New in 2.8.0
+## New in 2.8.1
 
-- Inkling 2 Mini is the default model on Macs with 24 GB or more, with the
-  DFlash2 draft by default and DSpark as the fallback
-  (`--draft-model thinkingmachines/Inkling-2-Mini`), and vision.
-- A default context of 491,505 tokens (about half a million) on Macs with 24 GB or
-  more; for the full context on a 24 GB Mac, see
-  [Long context on a 24 GB Mac](#long-context-on-a-24-gb-mac).
-- Draft trees for Inkling 2 Mini: several requests verified in one batch,
-  sampled requests and JSON-schema constrained output.
-- `thinking_budget` caps the thinking tokens; an explicit `0` answers without
-  thinking.
-- Thinking stays out of the answer text on every API.
-- `--model mlx-community/Qwen3.8-27B-4bit` serves Qwen3.8-27B as in 2.7.0.
+- Less memory: the Inkling engine allocates 257,933,312 bytes (about 258 MB)
+  less at the same context. Under static draft costs with greedy decoding, all
+  40 comparison requests on our M4 Pro matched 2.8.0 byte for byte.
+- Clearer errors when memory runs out: a request now reports
+  `insufficient_memory` when the inference engine exits under memory pressure,
+  and `context_length_exceeded` when it is the only request using engine memory
+  and still cannot fit. Both say how far the prompt got when available; the
+  second leaves the engine running.
+- Thinking loops: JustFit ends a thinking message that repeats the latest 32
+  tokens 16 times within the preceding 4,096. Tested with Inkling 2 Mini and
+  Qwen3.8-27B. `JUSTFIT_LOOP_DETECT=0` disables the detector.
+- `"thinking_budget": 0`: Inkling now keeps a second text message that follows
+  its first answer directly.
+- M4 Pro: lower Inkling verification time at 34K and 99K tokens.
+- The PyPI page shows a short description; the full documentation is on GitHub
+  and can be updated without a new package.
 
-Numbers and limits are in the [2.8.0 release notes](.github/release-notes-2.8.0.md)
+Numbers and limits are in the [2.8.1 release notes](.github/release-notes-2.8.1.md)
 and the [changelog](CHANGELOG.md).
 
 ## Performance
 
-Inkling 2 Mini with the shipped presets on macOS 27.2.1. Full protocol in
-[docs/RESULTS.md](docs/RESULTS.md).
+Measured on 2.8.0: Inkling 2 Mini with the shipped presets on macOS 27.2.1.
+Full protocol in [docs/RESULTS.md](docs/RESULTS.md).
 
 | | M4 Pro 24 GB | M5 Pro 24 GB | M6 32 GB¹ |
 | --- | ---: | ---: | ---: |
@@ -142,24 +146,41 @@ the prompt cache (see Known limits in the release notes).
 ## Long context on a 24 GB Mac
 
 A full 491K-token prompt needs nearly all the memory a 24 GB Mac lets you
-wire. If the whole system goes over the kernel's wired-memory limit, macOS
-kills the process holding the most, which is the server.
+wire. The default context for Inkling 2 Mini is 491,505 tokens on supported
+Macs with at least 24 GB, with no lower cap specific to M4; how far one request
+gets depends on how much memory the rest of the system is using at that moment.
 
-- Our M5 Pro (24 GB, no display) ran the full 491,505 tokens. The first token
-  came after 21.5 minutes.
-- Our M4 Pro MacBook (24 GB, display asleep, Apple Intelligence off) got to
-  about 459K tokens, 0.5 GB under the limit, before our test's safety margin
-  stopped it. We have not finished a full-length request on it.
+- In a 2.8.0 test on our 24 GB M5 Pro Mac mini with no display attached, a
+  491,309-token prompt completed. The first token arrived after about 21
+  minutes 34 seconds.
+- Our 24 GB M4 Pro MacBook did not finish a full-length request. In three
+  tests with Apple Intelligence off, prompt processing stopped at about 459K,
+  475K and 459K tokens; our test's memory guard stopped each run before the
+  first output token. In one 2.8.0 run with Apple Intelligence on, the guard
+  stopped the test at about 293K prompt tokens.
 
-On a MacBook two things wire extra memory while the server runs. The display:
-about 0.45 GB each time the lock-screen clock redraws, and 0.7 GB for a moving
-wallpaper. And Apple Intelligence: with the screen off it runs its on-device
-model in the background and briefly takes about 1.6 GB.
+On a 24 GB MacBook, whether a full-length request fits depends on how much
+memory the rest of the system is using. For long requests, lower
+`--max-context` if the Mac is short on memory.
 
-To use the full context on a 24 GB Mac, let the display sleep, use a still
-wallpaper, close GPU-heavy apps and turn off Apple Intelligence (System
-Settings → Apple Intelligence & Siri). Or start the server with a lower
-`--max-context`. Normal-length requests don't need any of this.
+On a MacBook, other parts of the system wire memory while the server runs, and
+the amount changes from one run to the next. In our measurements on one M4 Pro
+MacBook:
+
+- the display wired about 0.45 GB when the lock-screen clock redrew, and 0.7 GB
+  for a moving wallpaper;
+- Apple Intelligence, with the screen off, briefly took about 1.6 GB.
+
+For long requests on a 24 GB MacBook, let the display sleep, use a still
+wallpaper, close GPU-heavy apps, turn off Apple Intelligence (System Settings →
+Apple Intelligence & Siri), or start the server with a lower `--max-context`.
+
+If the inference engine exits under memory pressure, the request reports
+`insufficient_memory` and, when available, how far the prompt got (HTTP 503 for
+a non-streaming request; in a stream, the error arrives in the SSE data). If
+the request was the only one using engine memory and still could not fit after
+waiting, it ends with `context_length_exceeded` instead (HTTP 400 for a
+non-streaming request), and the engine keeps running.
 
 
 ## What changed since 2.3.1
@@ -193,9 +214,10 @@ from a full recompute.
 
 ## Source, results and paper
 
-This repository is the complete 2.8.0 source. `package-manifest.json` is the
+This repository is the complete 2.8.1 source. `package-manifest.json` is the
 published wheel's file list with SHA-256 pins; every source file here matches
-it (this README adds this section to the packaged one). `justfit build`
+it. Documentation is not pinned: the wheel carries a short package README, and
+this README can change after a release without a new package. `justfit build`
 rebuilds the native runtime from it (Rust/Cargo and Apple's Metal tools
 required).
 JustFit derives from Splash 1.3.0; see LICENSE, NOTICE and ORIGIN.json.

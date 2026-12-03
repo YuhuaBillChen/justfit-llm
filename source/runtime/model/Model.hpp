@@ -48,9 +48,13 @@ enum RequestFlag : uint32_t {
   // Each image span carries its pixel height and width before padding, and
   // its grid counts Inkling's 20-pixel patches (ImageSpan::patchPixels).
   RequestInklingImages = 1U << 3,
+  // 2.8.1: watch thinking for loops (ThinkingBudgetState::loop); thinkingEndTokenId is the close token, with or
+  // without a thinking budget.
+  RequestThinkingLoopDetect = 1U << 4,
 };
 
-inline constexpr uint32_t kRequestFlagBits = RequestIgnoreEndOfSequence | RequestVisionEmbeddings | RequestInklingImages;
+inline constexpr uint32_t kRequestFlagBits = RequestIgnoreEndOfSequence | RequestVisionEmbeddings | RequestInklingImages |
+                                             RequestThinkingLoopDetect;
 
 // A request's token selection, its fields in the native request frame's
 // order. The defaults are greedy selection with nothing changing the logits.

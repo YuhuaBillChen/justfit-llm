@@ -94,9 +94,14 @@ mod tests {
         let library = root.join("library with spaces and \"quotes\".dylib");
         fs::write(&library, b"fixture").unwrap();
         let config = Config { library, zlib: "/usr/lib/libz.dylib".into() };
-        let mut command = plan(&shim, Path::new("/bin/true"), &config).unwrap();
+        // a worker of our own: /bin/true does not exist on macOS (it is /usr/bin/true), so the test failed there
+        let worker = root.join("pdf worker");
+        fs::write(&worker, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = plan(&shim, &worker, &config).unwrap();
         let args: Vec<_> = command.get_args().map(|s| s.to_string_lossy().into_owned()).collect();
-        assert!(args.iter().any(|s| s == &format!("PDFIUM={}", config.library.display())));
+        // plan() passes canonical paths (macOS temp dirs are under /private/var)
+        assert!(args.iter().any(|s| s == &format!("PDFIUM={}", config.library.canonicalize().unwrap().display())));
         assert!(args.iter().any(|s| s == "ZLIB=/usr/lib/libz.dylib"));
         assert!(args.iter().any(|s| s.starts_with(PROFILE) && s.contains("file-read-metadata")));
         let output = command.output().unwrap();

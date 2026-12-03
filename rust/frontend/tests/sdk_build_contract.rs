@@ -1,7 +1,6 @@
 //! Public SDK contains native inputs, never a Python build identity oracle.
 use std::{path::{Path,PathBuf},process::{Command,Output},sync::atomic::{AtomicU64,Ordering}};
 static NEXT:AtomicU64=AtomicU64::new(0);
-const QUALIFIED:&str="src-157bacee619c7ae8d47681b62531885f1bd127015333620322a0bf9eaca6b198";
 struct Fixture(PathBuf);
 impl Fixture{
  fn new()->Self{
@@ -19,10 +18,13 @@ impl Fixture{
 impl Drop for Fixture{fn drop(&mut self){std::fs::remove_dir_all(&self.0).unwrap();}}
 #[test]
 fn stripped_sdk_keeps_only_exact_qualified_native_identity(){
- let fixture=Fixture::new();assert!(!fixture.0.join("dev").exists());assert_eq!(fixture.id(""),QUALIFIED);
- let changed_flags=fixture.id(" -DJUSTFIT_TEST_NEW_CONFIG=1");assert_ne!(changed_flags,QUALIFIED);assert_eq!(changed_flags,fixture.id(" -DJUSTFIT_TEST_NEW_CONFIG=1"));
- let source=fixture.0.join("runtime/main.mm");let original=std::fs::read(&source).unwrap();let mut changed=original.clone();changed.extend_from_slice(b"\n// identity contract mutation\n");std::fs::write(&source,changed).unwrap();let changed_source=fixture.id("");assert_ne!(changed_source,QUALIFIED);assert_ne!(changed_source,changed_flags);
- std::fs::write(source,original).unwrap();assert_eq!(fixture.id(""),QUALIFIED);
+ // 2.8.1: the identity is checked by its properties, not pinned to one source snapshot (a pin broke on every
+ // runtime change; 2.8.0 shipped with it stale). Same source + flags -> same id; any change -> a different id.
+ let fixture=Fixture::new();assert!(!fixture.0.join("dev").exists());let qualified=fixture.id("");
+ assert!(qualified.len()==68&&qualified.starts_with("src-")&&qualified[4..].bytes().all(|b|b.is_ascii_hexdigit()),"{qualified}");assert_eq!(fixture.id(""),qualified);
+ let changed_flags=fixture.id(" -DJUSTFIT_TEST_NEW_CONFIG=1");assert_ne!(changed_flags,qualified);assert_eq!(changed_flags,fixture.id(" -DJUSTFIT_TEST_NEW_CONFIG=1"));
+ let source=fixture.0.join("runtime/main.mm");let original=std::fs::read(&source).unwrap();let mut changed=original.clone();changed.extend_from_slice(b"\n// identity contract mutation\n");std::fs::write(&source,changed).unwrap();let changed_source=fixture.id("");assert_ne!(changed_source,qualified);assert_ne!(changed_source,changed_flags);
+ std::fs::write(source,original).unwrap();assert_eq!(fixture.id(""),qualified);
 }
 #[test]
 fn native_config_helper_records_and_detects_stale_without_python(){

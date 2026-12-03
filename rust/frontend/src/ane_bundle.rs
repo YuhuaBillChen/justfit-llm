@@ -281,6 +281,7 @@ mod tests {
         zip.start_file("bundle.json",options).unwrap();zip.write_all(&serde_json::to_vec(&meta).unwrap()).unwrap();for (name,bytes) in files{zip.start_file(name,options).unwrap();zip.write_all(&bytes).unwrap();}zip.finish().unwrap();let sha=regular_sha(&archive).unwrap();(archive,sha,meta)
     }}
     #[test]
+    #[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native ANE packages are macOS arm64 only")]
     fn native_metadata_rejects_wrong_device_namespace_paths_and_qualification(){
         let fixture=Fixture::new();let (_,_,meta)=fixture.archive(4096);let vision=regular_sha(&fixture.model.join("vision/model.bin")).unwrap();validate(&meta,"m4",&fixture.current,&vision).unwrap();
         for n in 0..12{let mut bad=meta.clone();match n{
@@ -289,6 +290,7 @@ mod tests {
         }
     }
     #[test]
+    #[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native ANE packages are macOS arm64 only")]
     fn two_native_tiers_install_reuse_bind_and_keep_compiled_files_unchanged(){
         let fixture=Fixture::new();let (archive,pin,meta)=fixture.archive(4096);assert!(bind_at(&fixture.project,"m4",&fixture.model,&fixture.cache,&fixture.current).unwrap().is_none());
         install_at(&fixture.project,&archive,&pin,"m4",&fixture.model,&fixture.cache,&fixture.current).unwrap();assert!(bind_at(&fixture.project,"m4",&fixture.model,&fixture.cache,&fixture.current).unwrap().is_none());
@@ -300,6 +302,7 @@ mod tests {
         assert_eq!(before,file_set(&fixture.cache).unwrap());assert_eq!(modified,fs::metadata(first).unwrap().modified().unwrap());assert_eq!(bind_at(&fixture.project,"m4",&fixture.model,&fixture.cache,&fixture.current).unwrap(),Some(top));
     }
     #[test]
+    #[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native ANE packages are macOS arm64 only")]
     fn bad_archive_pin_and_existing_cache_conflict_do_not_replace_owner_files(){
         let fixture=Fixture::new();let (archive,pin,meta)=fixture.archive(4096);assert!(install_at(&fixture.project,&archive,&"0".repeat(64),"m4",&fixture.model,&fixture.cache,&fixture.current).is_err());assert!(!fixture.cache.exists());
         let target=fixture.cache.join(meta["groups"][0]["cache_relative"].as_str().unwrap());fs::create_dir_all(&target).unwrap();fs::write(target.join("owner"),b"preserve").unwrap();
@@ -326,6 +329,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native ANE packages are macOS arm64 only")]
     fn readonly_hub_model_blob_symlinks_are_valid_inputs() {
         let fixture=Fixture::new();let (archive,pin,_)=fixture.archive(4096);
         let path=fixture.model.join("vision/model.bin");let blob=fixture.root.join("owner-vision-blob");fs::rename(&path,&blob).unwrap();std::os::unix::fs::symlink(&blob,&path).unwrap();
@@ -369,6 +374,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native ANE packages are macOS arm64 only")]
     fn graph_only_binding_survives_missing_compiled_cache_without_fake_guards(){
         let fixture=Fixture::new();for capacity in [4096,8192]{let (archive,pin,_)=fixture.archive(capacity);install_at(&fixture.project,&archive,&pin,"m4",&fixture.model,&fixture.cache,&fixture.current).unwrap();}
         fs::remove_dir_all(&fixture.cache).unwrap();let top=bind_at(&fixture.project,"m4",&fixture.model,&fixture.cache,&fixture.current).unwrap().unwrap();assert!(!fixture.cache.exists());
@@ -376,6 +383,7 @@ mod tests {
         assert_eq!(bind_at(&fixture.project,"m4",&fixture.model,&fixture.cache,&fixture.current).unwrap(),Some(top));
     }
     #[test]
+    #[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native ANE packages are macOS arm64 only")]
     fn existing_bound_profile_keeps_graph_identity_after_cache_disappears(){
         let fixture=Fixture::new();for capacity in [4096,8192]{let (archive,pin,_)=fixture.archive(capacity);install_at(&fixture.project,&archive,&pin,"m4",&fixture.model,&fixture.cache,&fixture.current).unwrap();}
         let top=bind_at(&fixture.project,"m4",&fixture.model,&fixture.cache,&fixture.current).unwrap().unwrap();let before=regular_sha(&top).unwrap();fs::remove_dir_all(&fixture.cache).unwrap();assert_eq!(bind_at(&fixture.project,"m4",&fixture.model,&fixture.cache,&fixture.current).unwrap(),Some(top.clone()));assert_eq!(regular_sha(&top).unwrap(),before);assert!(!fixture.cache.exists());
@@ -383,6 +391,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native ANE packages are macOS arm64 only")]
     fn cross_os_graph_delivery_extracts_no_compiled_programs_and_binds_current_build(){
         let fixture=Fixture::new();let current=Identity{chip:fixture.current.chip.clone(),os_build:"future-build".into()};let assets=fixture.project.join("local-state/ane-default/test/graphs");
         for capacity in [4096,8192]{let (archive,pin,_)=fixture.archive(capacity);
@@ -402,6 +412,7 @@ mod tests {
         assert!(file_set(&fixture.cache).unwrap().is_empty());
     }
     #[test]
+    #[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native ANE packages are macOS arm64 only")]
     fn archive_snapshot_is_independent_of_source_and_never_replaces_an_owner(){
         let fixture=Fixture::new();let source=fixture.root.join("source.zip");fs::write(&source,b"before").unwrap();let pin=regular_sha(&source).unwrap();let target=fixture.root.join("snapshot.zip");
         snapshot(&source,&target,&pin).unwrap();fs::write(&source,b"after").unwrap();assert_eq!(fs::read(&target).unwrap(),b"before");
@@ -409,6 +420,7 @@ mod tests {
         let bad=fixture.root.join("wrong-pin.zip");assert!(snapshot(&source,&bad,&pin).is_err());
     }
     #[test]
+    #[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native ANE packages are macOS arm64 only")]
     fn stale_stage_cleanup_only_removes_marked_dead_owner(){
         let fixture=Fixture::new();let assets=fixture.root.join("assets");fs::create_dir(&assets).unwrap();
         let mut child=std::process::Command::new("/usr/bin/true").spawn().unwrap();let pid=child.id();child.wait().unwrap();
@@ -419,6 +431,8 @@ mod tests {
     }
 
     #[test]
+
+    #[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native ANE packages are macOS arm64 only")]
     fn default_delivery_installs_two_pinned_payload_tiers_and_reuses_private_profile(){
         const CASE:&str="ane_bundle::tests::default_delivery_installs_two_pinned_payload_tiers_and_reuses_private_profile";
         if std::env::var("JUSTFIT_DELIVERY_TEST_CHILD").as_deref()!=Ok("1"){

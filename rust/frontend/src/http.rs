@@ -652,6 +652,16 @@ async fn generate(
     let mut matched = 0;
     let mut lane = Value::Null;
     let mut stopped = false;
+    // thinking_budget 0: a thinking message has opened since the prefilled answer (see the cut below).
+    let mut thought_since_answer = false;
+    // 2.8.1 loop detection, second stage: the engine watches the first thinking message and closes
+    // it on a loop; each later thinking message (every one under thinking_budget 0) is watched here from a fresh window,
+    // and a loop in it ends the turn (finish length, usage.loop_detected). JUSTFIT_LOOP_DETECT=0 turns both off.
+    let end_message = content_text.and_then(|_| s.front.tokenizer.token_to_id("<|end_message|>"));
+    let loop_on = content_thinking.is_some() && std::env::var("JUSTFIT_LOOP_DETECT").map_or(true, |v| v != "0");
+    let mut thinking_messages = 0u32;
+    let mut loop_watch: Option<crate::generation::LoopWindow> = None;
+    let mut loop_cut = false;
     let mut consumed=0usize;
     let mut stop_sequence=None;
     // return_token_ids: the generated ids, and whether a stream has sent the prompt's.
@@ -712,6 +722,7 @@ async fn generate(
                     emit(sender, value).await?;
                 }
             }
+            PROGRESS if !p.client_progress => {}
             PROGRESS => {
                 let mut update = chunk(&id, created, &s.front.response_model, p.raw, json!({}), Value::Null);
                 update["prompt_progress"] = json!({"total":u32_at(&p.frame.payload,30)?,"cache":matched,"processed":u32_at(&frame.payload,8)?,"time_ms":u64_at(&frame.payload,12)? as f64/1000.});
@@ -759,13 +770,33 @@ async fn generate(
                         }
                         _ => {}
                     }
-                    // Explicit thinking_budget 0 (the answer is prefilled): a <|content_text|> in the output is a
-                    // second answer; the turn ends there. Thinking before it stays reasoning and a tool call
-                    // after the answer still runs.
-                    if p.answer_only && content_text == Some(token) {
+                    // Explicit thinking_budget 0 (the answer is prefilled): a <|content_text|> after a thinking
+                    // message is a second answer (usually a repeat); the turn ends there. Thinking before it stays
+                    // reasoning and a tool call after the answer still runs. A second text message that follows the
+                    // answer directly is a continuation and stays content (2.8.1 tb0 probe: none were repeats).
+                    if loop_on {
+                        if Some(token) == content_thinking {
+                            thinking_messages += 1;
+                            loop_watch = (thinking_messages >= if p.answer_only { 1 } else { 2 }).then(crate::generation::LoopWindow::default);
+                        } else if Some(token) == end_message {
+                            loop_watch = None;
+                        } else if loop_watch.as_mut().is_some_and(|w| w.push(token)) {
+                            loop_cut = true;
+                            stopped = true;
+                            ticket.cancel();
+                            continue;
+                        }
+                    }
+                    if p.answer_only && Some(token) == content_thinking { thought_since_answer = true; }
+                    if p.answer_only && thought_since_answer && content_text == Some(token) {
                         stopped = true;
                         ticket.cancel();
                         continue;
+                    }
+                    // The answer message boundary is special tokens only: start the next message on a new paragraph.
+                    if p.answer_only && content_text == Some(token) && reasoning_closed {
+                        let tail = if pending.is_empty() { content.as_str() } else { pending.as_str() };
+                        pending.push_str(if tail.ends_with("\n\n") || tail.is_empty() { "" } else if tail.ends_with('\n') { "\n" } else { "\n\n" });
                     }
                     if reasoning_closed && Some(token) == content_thinking {
                         reasoning_closed = false;
@@ -906,7 +937,9 @@ async fn generate(
                     )
                     .await?;
                 }
-                let mut reason = if stopped || frame.payload[8] == 0 {
+                let mut reason = if loop_cut {
+                    "length"
+                } else if stopped || frame.payload[8] == 0 {
                     "stop"
                 } else if frame.payload[8] == 1 {
                     "length"
@@ -930,7 +963,8 @@ async fn generate(
                         }).await.map_err(|_|bad("structured output validation failed"))??;
                     }
                 }
-                let usage = json!({"prompt_tokens":prompt,"completion_tokens":generated,"total_tokens":prompt+generated,"prompt_tokens_details":{"cached_tokens":matched},"completion_tokens_details":{"reasoning_tokens":reasoning_tokens}});
+                let mut usage = json!({"prompt_tokens":prompt,"completion_tokens":generated,"total_tokens":prompt+generated,"prompt_tokens_details":{"cached_tokens":matched},"completion_tokens_details":{"reasoning_tokens":reasoning_tokens}});
+                if loop_cut { usage["loop_detected"] = json!(true); }
                 let mut message = json!({"role":"assistant","content":if !p.raw && content.is_empty(){Value::Null}else{json!(content)}});
                 if !calls.is_empty(){message["tool_calls"]=json!(calls);}
                 if !reasoning.is_empty() {
@@ -1132,7 +1166,7 @@ mod deadline_tests {
             thinking: false, stop: vec![], raw: true, budget: 1, timeout,
             public_id: String::new(), created_at: 0, vision_owner: None,
             constraint: None, tools: None, response_schema: None, internal_start: false, answer_only: false,
-            prompt_token_ids: None, rendered_prompt: None,
+            prompt_token_ids: None, rendered_prompt: None, client_progress: false,
         }
     }
     #[test]

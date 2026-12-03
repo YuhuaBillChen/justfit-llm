@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.8.1
+
+- Less memory: the Inkling engine allocates 257,933,312 bytes (about 258 MB)
+  less at the same context. Under static draft costs with greedy decoding, all
+  40 comparison requests on our M4 Pro matched 2.8.0 byte for byte.
+- Clearer errors when memory runs out: a request now reports
+  `insufficient_memory` when the inference engine exits under memory pressure,
+  and `context_length_exceeded` when it is the only request using engine memory
+  and still cannot fit. Both say how far the prompt got when available; the
+  second leaves the engine running.
+- Thinking loops: JustFit ends a thinking message that repeats the latest 32
+  tokens 16 times within the preceding 4,096. Tested with Inkling 2 Mini and
+  Qwen3.8-27B. `JUSTFIT_LOOP_DETECT=0` disables the detector.
+- `"thinking_budget": 0`: Inkling now keeps a second text message that follows
+  its first answer directly.
+- M4 Pro: lower Inkling verification time at 34K and 99K tokens.
+- The PyPI page shows a short description; the full documentation is on GitHub
+  and can be updated without a new package.
+- See [the release notes](.github/release-notes-2.8.1.md) for measurements and
+  known limits.
+
 ## 2.8.0
 
 - Inkling 2 Mini is the default model on Macs with 24 GB or more: the IQ4_NL GGUF from

@@ -469,6 +469,8 @@ private:
   // Takes a resident request's lane: its state and KV pages go back,
   // and it waits, for `reason`, until admission resumes it with room for
   // workEnd tokens of KV to replay its history from the cache.
+  [[nodiscard]] bool aloneHoldingMemory(uint64_t requestId) const;
+  [[nodiscard]] std::string contextExceedsMemoryMessage(const Request &active) const;
   void suspendLane(Request &request, uint64_t workEnd, metal::AllocationFailure failure,
                    StateFailure reason, double nowMilliseconds);
   // A lane that could not grow yields its memory: it waits for memory, and

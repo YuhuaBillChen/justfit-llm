@@ -241,6 +241,8 @@ public:
   };
   [[nodiscard]] bool hasDraft() const noexcept { return drafter_; }
   [[nodiscard]] bool usesDFlash() const noexcept { return dflash_.has_value(); }
+  // Bytes released after loading (F32 originals, arenas served from the heap), kept by the planner as a reserve.
+  [[nodiscard]] uint64_t releasedBytes() const noexcept { return releasedF32Bytes_ + releasedArenaBytes_; }
   // After draft(): the DFlash2 selector scores a draft tree is built from.
   [[nodiscard]] InklingDFlash::TreeScores dflashTreeScores() const { return dflash_->treeScores(); }
   // Verify rows of a DSpark round: the anchor and the proposals.
@@ -770,6 +772,7 @@ public:
       // f32 logits through the engine's decode plan, eight rows at a time
       using namespace justfit::ops;
       const Dense &d = it->second;
+      MetalBuffer yf;
       for (uint32_t r0 = 0; r0 < count; r0 += 8) {
         const uint32_t n = std::min<uint32_t>(8, count - r0);
         const LinearPlan plan = linear_->decodePlan(d.proj32, 1);
@@ -780,11 +783,13 @@ public:
               c, {ceilDiv(uint64_t(storage) * d.in, 256)});
         LinearBuffers b{};
         b.input = backend_.view(xb_, 0, uint64_t(storage) * d.in * 2);
-        b.output = backend_.view(yf_, 0, uint64_t(storage) * d.outPadded * 4);
+        if (!yf)
+          yf = lmOutput(storage, d.outPadded);
+        b.output = yf;
         b.scratch = scratch_;
         (void)linear_->add(g, b, d.proj32, plan);
         InklingElementParams cp{n, d.out, d.outPadded, 0, out.stride, 0};
-        g.add("inkling_copy", {backend_.view(yf_, 0, uint64_t(storage) * d.outPadded * 4),
+        g.add("inkling_copy", {yf,
                                heap_->view(out.offset + uint64_t(r0) * out.stride, uint64_t(n - 1) * out.stride + d.out)},
               cp, {ceilDiv(uint64_t(n) * d.out, 256)});
       }
@@ -1607,6 +1612,16 @@ private:
     g.add(tq4 ? "inkling_attention_merge_tq4" : "inkling_attention_merge", {splitPart_, view(o)}, p,
           {kDraftRows, cfg_.heads, 1}, {128, 1, 1});
   }
+  // The lm_head's float output rows [storage][outPadded]: the yf arena, else heap space (graphs outside a planned
+  // forward; the caller's heap reset or the next forward frees it).
+  MetalBuffer lmOutput(uint32_t storage, uint32_t outPadded) {
+    const uint64_t floats = uint64_t(storage) * outPadded;
+    if (yf_)
+      return backend_.view(yf_, 0, floats * 4);
+    if (heap_->placements)
+      throw std::logic_error("lm_head output inside a planned forward");
+    return heap_->view(heap_->alloc(floats), floats);
+  }
   // Unsoftcapped lm_head rows into `out` (rows of cfg_.vocab floats).
   void lmHead(CommandGraph &g, const Act &x, uint32_t count, const MetalBuffer &out) {
     using namespace justfit::ops;
@@ -1620,11 +1635,12 @@ private:
           c, {ceilDiv(uint64_t(storage) * d.in, 256)});
     LinearBuffers b{};
     b.input = backend_.view(xb_, 0, uint64_t(storage) * d.in * 2);
-    b.output = backend_.view(yf_, 0, uint64_t(storage) * d.outPadded * 4);
+    const MetalBuffer yf = lmOutput(storage, d.outPadded);
+    b.output = yf;
     b.scratch = scratch_;
     (void)linear_->add(g, b, d.proj32, plan);
     InklingElementParams cp{count, d.out, d.outPadded, 0, cfg_.vocab, 0};
-    g.add("inkling_copy", {backend_.view(yf_, 0, uint64_t(storage) * d.outPadded * 4), out}, cp,
+    g.add("inkling_copy", {yf, out}, cp,
           {ceilDiv(uint64_t(count) * d.out, 256)});
   }
 
@@ -2461,6 +2477,8 @@ private:
   std::vector<std::string> liveNames_;
   uint64_t heapReported_ = 0;
   bool dryRun_ = false, heapFitted_ = false;
+  bool f32Released_ = false;
+  uint64_t releasedF32Bytes_ = 0, releasedArenaBytes_ = 0;
   using LiveInterval = std::pair<int64_t, int64_t>;
   struct HeapPlan {
     std::vector<std::pair<uint64_t, uint64_t>> entries; // aligned floats, offset
@@ -2670,8 +2688,10 @@ public:
     heapFitted_ = true;
     // A failure here (a transient allocation refused at startup, a graph that
     // cannot be built) keeps the formula's heap: sizing never fails startup.
-    uint64_t peak = 0;
+    uint64_t peak = 0, guBaselinePeak = 0;
+    bool guReleased = false;
     try {
+     for (;;) {
       const justfit::kv::Layout layout = kvLayout(format);
       const uint32_t verifyRows = std::min<uint32_t>(2 * kDraftRows, maxRows_);
       const uint32_t pagesNeeded = (maxRows_ + verifyRows + 2 * justfit::kv::kPageTokens +
@@ -2714,6 +2734,17 @@ public:
         measure([&] { (void)argmaxRows(0, verifyRows); });
         measure([&] { (void)draft(lane, pages, table, 1u, maxRows_, 0.3f); });
       }
+      // 2.8.1: moe-gu joins the heap. This pass measured the heap with it standalone; release it and refit.
+      if (guReleased || !moeGu_ || std::getenv("INKLING_MOE_ARENAS"))
+        break;
+      guBaselinePeak = peak;
+      guReleased = true;
+      releasedArenaBytes_ += moeGu_.allocatedBytes();
+      moeGu_ = MetalBuffer{};
+      peak = 0;
+      heapPlans_.clear();
+      heap_->reset(0);
+     }
     } catch (const std::exception &error) {
       dryRun_ = false;
       prefillPhase = false;
@@ -2739,6 +2770,15 @@ public:
     table_ = MetalBuffer{};
     const uint64_t fitted = (peak + 63) / 64 * 64;
     const uint64_t formula = heap_->capacity();
+    if (guReleased) {
+      // the reserve keeps only the net saving: the heap grew by (refit - baseline), both capped at the formula
+      const uint64_t base = std::min<uint64_t>((guBaselinePeak + 63) / 64 * 64, formula);
+      const uint64_t growth = (std::min(fitted, formula) - std::min(base, std::min(fitted, formula))) * 4;
+      releasedArenaBytes_ -= std::min(releasedArenaBytes_, growth);
+      std::fprintf(stderr, "inkling: moe-gu in the heap: baseline heap %.1f MiB, refit %.1f MiB, growth %llu B kept out of the reserve\n",
+                   double(base) * 4 / (1 << 20), double(std::min(fitted, formula)) * 4 / (1 << 20),
+                   static_cast<unsigned long long>(growth));
+    }
     if (fitted < formula) {
       heap_.reset();
       try {
@@ -3184,6 +3224,25 @@ private:
                                                   backend_.view(out, planes.plane0, planes.meta));
   }
 
+  // 2.8.1: the F32 originals of the shadowed tensors are released; every dispatch then binds the shadow (the *_bw
+  // kernels and the controls' packed kernels). Kept where a switch selects a path that reads F32 only.
+  void releaseF32Originals() {
+    static const bool keep = !splash174Packed || !engine_ || std::getenv("INKLING_KEEP_F32") ||
+                             std::getenv("INKLING_FLOAT_PREFILL") || std::getenv("INKLING_NO_FLOAT_MMA") ||
+                             std::getenv("INKLING_CTRL_BATCH") || std::getenv("INKLING_FLOAT_MIN");
+    if (keep)
+      return;
+    unsigned count = 0;
+    for (auto &[n, t] : weights_)
+      if (t.exactBf16 && t.buffer) {
+        releasedF32Bytes_ += t.buffer.allocatedBytes();
+        t.buffer = MetalBuffer{};
+        ++count;
+      }
+    f32Released_ = count != 0;
+    std::fprintf(stderr, "inkling: released %u F32 originals (%llu B); their exact BF16 shadows serve them\n", count,
+                 (unsigned long long)releasedF32Bytes_);
+  }
   void packSplash174Weights() {
     if (!std::getenv("INKLING_SPLASH174_PACK"))
       return;
@@ -3319,6 +3378,7 @@ private:
         total += 640ull << 20;
       }
     }
+    releaseF32Originals();
     weightBytes_ = backend_.memoryStats().allocatedBytes - before; // the linear workspaces below are arenas
     if (engine_) {
       auto alloc = [&](uint64_t bytes, const char *label) {
@@ -3339,6 +3399,11 @@ private:
       ctrlH_ = alloc(uint64_t(maxRows_) * 512 * 2, "inkling-ctrl-h");
       yb_ = alloc(uint64_t(maxStorageRows_) * maxOut * 2, "inkling-yb");
       yf_ = alloc(uint64_t(32) * maxVocab * 4, "inkling-yf");
+      // 2.8.1: served from the activation heap (lmOutput); its allocation size joins the released reserve
+      if (!std::getenv("INKLING_YF_ARENA")) {
+        releasedArenaBytes_ += yf_.allocatedBytes();
+        yf_ = MetalBuffer{};
+      }
     }
     std::fprintf(stderr, "inkling: %s path, %zu dense, %zu expert slabs, %zu raw, %.2f GiB in %.1f s\n",
                  engine_ ? "engine" : "reference", dense_.size(), experts_.size(), weights_.size(),
@@ -3435,7 +3500,7 @@ private:
       g.add("inkling_to_bf16", {heap_->view(x.offset, uint64_t(rows - 1) * x.stride + x.cols),
                                 backend_.view(floatIn_, 0, uint64_t(rows) * in * 2)},
             c, {ceilDiv(uint64_t(rows) * in, 256)});
-      const auto seg = justfit::ops::QuantizedSegment::floats(out, in, t.buffer);
+      const auto seg = floatSegment(t, out, in);
       justfit::ops::addGgufFloat(g, backend_.view(floatIn_, 0, uint64_t(rows) * in * 2), seg,
                                  heap_->view(y.offset, uint64_t(rows - 1) * y.stride + y.cols), rows, y.stride, 0,
                                  justfit::ops::FloatOutput::Float32, linear_->ggufFloatTile(rows, out));
@@ -3670,7 +3735,7 @@ private:
     p.y_stride = y[0].stride;
     p.eps = 1e-6f;
     const auto exact = [&](const Tensor *const *weights) {
-      return splash174Packed && !dryRun_ && std::all_of(weights, weights + n,
+      return splash174Packed && (!dryRun_ || f32Released_) && std::all_of(weights, weights + n,
           [](const Tensor *t) { return bool(t->exactBf16); });
     };
     const bool packedDown = exact(down), packedApply = exact(gf);
@@ -3708,15 +3773,15 @@ private:
       // verify and decode steps: down and gain|forget + mix in two dispatches of many
       // threadgroups (INKLING_CTRL_FUSED=0: the float projections and inkling_control2)
       static const bool ctrlFused = !std::getenv("INKLING_CTRL_FUSED") || std::atoi(std::getenv("INKLING_CTRL_FUSED")) != 0;
-      if (ctrlFused && rows_ <= 2 && rank % 32 == 0 && rank <= 128 && W % 32 == 0) {
+      if (ctrlFused && rows_ <= 2 && rank % 32 == 0 && rank <= 128 && W % 32 == 0 && down.buffer && gfw.buffer) {
         InklingCtrlParams p{rows_, W, rank, x.stride, message.stride, y.stride};
         g.add("inkling_ctrl_down", {cat, down.buffer, h}, p, {rank}, {256, 1, 1});
         g.add("inkling_ctrl_apply", {view(x), view(message), h, gfw.buffer, view(y)}, p, {W / 32}, {256, 1, 1});
         return y;
       }
-      addGgufFloat(g, cat, QuantizedSegment::floats(rank, 2 * W, down.buffer), h, rows_, rank, 0, FloatOutput::BFloat16,
+      addGgufFloat(g, cat, floatSegment(down, rank, 2 * W), h, rows_, rank, 0, FloatOutput::BFloat16,
                    useSimdgroup ? FloatTile::Simdgroup : linear_->ggufFloatTile(rows_, rank));
-      addGgufFloat(g, h, QuantizedSegment::floats(2 * W, rank, gfw.buffer), view(gf), rows_, gf.stride, 0,
+      addGgufFloat(g, h, floatSegment(gfw, 2 * W, rank), view(gf), rows_, gf.stride, 0,
                    FloatOutput::Float32, linear_->ggufFloatTile(rows_, 2 * W));
     } else {
       const Act cat = alloc(2 * W);
@@ -3766,11 +3831,16 @@ private:
     g.add("inkling_rmsnorm_bf16", {view(x), weight ? weight->buffer : dummy_, slotView(slot, storage, cfg_.width)}, p,
           {storage}, {256, 1, 1});
   }
+  // The float segment of an F32 tensor: its exact BF16 shadow once the original is released (releaseF32Originals).
+  static justfit::ops::QuantizedSegment floatSegment(const Tensor &t, uint32_t out, uint32_t in) {
+    return !t.buffer && t.exactBf16 ? justfit::ops::QuantizedSegment::floatsBf16(out, in, t.exactBf16)
+                                    : justfit::ops::QuantizedSegment::floats(out, in, t.buffer);
+  }
   // A float (F32) projection of bf16 input rows already in `input`
   void linearFromBf16(CommandGraph &g, const MetalBuffer &input, uint32_t rows, const Tensor &t, const Act &y) {
     using namespace justfit::ops;
     const uint32_t in = static_cast<uint32_t>(t.dims[0]), out = static_cast<uint32_t>(t.dims[1]);
-    if (splash174Packed && !dryRun_ && rows <= 16 && t.exactBf16 &&
+    if (splash174Packed && (!dryRun_ || !t.buffer) && rows <= 16 && t.exactBf16 &&
         linear_->ggufFloatTile(rows, out) == FloatTile::Simdgroup) {
       g.add("gguf_float_f32_bw",
             {backend_.view(input, 0, uint64_t(rows) * in * 2), t.exactBf16,
@@ -3778,7 +3848,7 @@ private:
             GgufFloatParams{rows, in, out, y.stride, 0}, {out / 8, 1, 1}, {512, 1, 1});
       return;
     }
-    addGgufFloat(g, backend_.view(input, 0, uint64_t(rows) * in * 2), QuantizedSegment::floats(out, in, t.buffer),
+    addGgufFloat(g, backend_.view(input, 0, uint64_t(rows) * in * 2), floatSegment(t, out, in),
                  heap_->view(y.offset, uint64_t(rows - 1) * y.stride + y.cols), rows, y.stride, 0, FloatOutput::Float32,
                  linear_->ggufFloatTile(rows, out));
   }
@@ -3836,6 +3906,12 @@ private:
     const uint32_t sharedTiles = sharedVerifyOn() ? std::min(kSharedRows * cfg_.topK / 8 + cfg_.experts, kSharedRows * cfg_.topK) + kSharedRows / 8 : 0u;
     moeSums_ = a(uint64_t(std::max(moeTiles(8), sharedTiles)) * table16_sums_per_tile(std::max(cfg_.width, ffWidth())) * 4 + 64, "moe-sums");
     moeOut_ = a(standaloneRows * cfg_.width * 2, "moe-out");
+    // 2.8.1: every graph takes these from the heap (groupedMoe scratch); their allocation sizes join the reserve
+    if (!std::getenv("INKLING_MOE_ARENAS"))
+      for (MetalBuffer *b : {&moeIn_, &moeAct_, &moeOut_}) {
+        releasedArenaBytes_ += b->allocatedBytes();
+        *b = MetalBuffer{};
+      }
   }
   // preCast: moeXb_ already holds the bf16 normed rows (rmsnorm_bf16)
   // skipRoute (analysis, moeBench): the routes and the bf16 rows are already in
@@ -3869,14 +3945,18 @@ private:
     // Record three allocations inside this visit's heap mark. The existing
     // planner derives closed intervals from their real dispatch bindings.
     const auto scratch = [&](const MetalBuffer &standalone, uint32_t columns) {
-      if (!aliased)
+      if (!aliased && standalone)
         return standalone;
+      if (!aliased && heap_->placements)
+        throw std::logic_error("MoE scratch in a planned forward that does not overlay it");
       const uint64_t floats = groupedRows * columns / 2;
       return heap_->view(heap_->alloc(floats), floats);
     };
     const MetalBuffer moeIn = scratch(moeIn_, cfg_.width);
     const MetalBuffer moeAct = scratch(moeAct_, ffWidth());
     const MetalBuffer moeOut = scratch(moeOut_, cfg_.width);
+    // gate|up rows: the arena while it is kept (fitHeap's baseline pass, INKLING_MOE_ARENAS=1), else the heap
+    const MetalBuffer moeGu = moeGu_ ? moeGu_ : scratch(moeGu_, 2 * cfg_.ff);
     if (aliased && !dryRun_)
       ++moeAliasWindows_;
     InklingRouteParams rp{rows, cfg_.experts, k, cfg_.weightScale, 0, rpr};
@@ -4026,10 +4106,10 @@ private:
         g.add(kgu, {moeIn, moeTiles_, moeTileCount_, gu.seg.plane0, gu.seg.plane1Slot(), gu.seg.meta, moeAct}, gup,
               {cfg_.ff / GGUF_STAGED_COLUMNS, tiles, 1}, {GGUF_STAGED_THREADS, 1, 1});
       } else {
-        pass(gu, moeIn, moeGu_);
+        pass(gu, moeIn, moeGu);
         const uint32_t grouped = tiles * tileRows;
         InklingSituParams sp{grouped, cfg_.ff, cfg_.situBeta, cfg_.situLinearBeta, F};
-        g.add("inkling_situ_bf16", {moeGu_, moeAct}, sp, {ceilDiv(uint64_t(grouped) * cfg_.ff, 256)});
+        g.add("inkling_situ_bf16", {moeGu, moeAct}, sp, {ceilDiv(uint64_t(grouped) * cfg_.ff, 256)});
       }
       if (moePrefillMode & 2) {
         MoeGgufExpertParams dnp{dn.in, dn.outPerExpert, cfg_.experts, dn.seg.formatId, dn.seg.formatId};
@@ -4069,21 +4149,21 @@ private:
             g.gpuIndirectGrid(2);
         } else {
           g.add("inkling_moe_gu_sgu",
-                {moeIn, moeTiles_, moeTileCount_, gu.seg.plane0, gu.seg.plane1Slot(), gu.seg.meta, moeAct, moeGu_}, sp,
+                {moeIn, moeTiles_, moeTileCount_, gu.seg.plane0, gu.seg.plane1Slot(), gu.seg.meta, moeAct, moeGu}, sp,
                 {cfg_.ff / 32, tiles, 1}, {64, 1, 1});
         }
       } else if (rowdot)
-        passRowdot(gu, moeIn, moeGu_);
+        passRowdot(gu, moeIn, moeGu);
       else
-        pass(gu, moeIn, moeGu_);
+        pass(gu, moeIn, moeGu);
       const uint32_t grouped = tiles * tileRows;
       InklingSituParams sp{grouped, cfg_.ff, cfg_.situBeta, cfg_.situLinearBeta, F};
       // the row-dot passes read live rows only (INKLING_SITU_LIVE=0: every grouped row)
       if (!sgu) {
         if (rowdot && sguSituLive)
-          g.add("inkling_situ_live", {moeGu_, moeAct, moeTiles_, moeTileCount_}, sp, {ceilDiv(uint64_t(grouped) * cfg_.ff, 256)});
+          g.add("inkling_situ_live", {moeGu, moeAct, moeTiles_, moeTileCount_}, sp, {ceilDiv(uint64_t(grouped) * cfg_.ff, 256)});
         else
-          g.add("inkling_situ_bf16", {moeGu_, moeAct}, sp, {ceilDiv(uint64_t(grouped) * cfg_.ff, 256)});
+          g.add("inkling_situ_bf16", {moeGu, moeAct}, sp, {ceilDiv(uint64_t(grouped) * cfg_.ff, 256)});
       }
       if (sgd) {
         MoeGgufExpertParams ep{dn.in, dn.outPerExpert, cfg_.experts, dn.seg.formatId, dn.seg.formatId};

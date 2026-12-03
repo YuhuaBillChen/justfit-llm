@@ -27,6 +27,10 @@ pub struct Prepared {
     // Inkling with an explicit thinking_budget 0: the turn ends where Inkling starts a second answer
     // (thinking in between stays reasoning; a tool call after the answer still runs).
     pub answer_only: bool,
+    // The client asked for prompt_progress chunks (return_progress). The native
+    // request always asks for Progress events so a failure can say how far the
+    // prompt got (engine::lifecycle); only this decides whether clients see them.
+    pub client_progress: bool,
 }
 
 fn number(body: &Value, key: &str, default: f64, min: f64, max: f64) -> Result<f32> {
@@ -180,13 +184,15 @@ impl Frontend {
                 "thinking_budget requires thinking and room for a final answer",
             ));
         }
+        let close = self.tokenizer.token_to_id(if self.open_generation() { "<|end_message|>" } else { "</think>" });
         let end = if thinking_budget == 0 {
             0
         } else {
-            self.tokenizer
-                .token_to_id(if self.open_generation() { "<|end_message|>" } else { "</think>" })
-                .ok_or_else(|| bad("thinking end token is unavailable"))?
+            close.ok_or_else(|| bad("thinking end token is unavailable"))?
         };
+        // 2.8.1 thinking-loop detection (engine ThinkingBudgetState; default on, JUSTFIT_LOOP_DETECT=0 turns it off):
+        // while thinking, a loop closes thinking as an expired budget would. The close token travels without a budget.
+        let loop_close = close.filter(|_| thinking && std::env::var("JUSTFIT_LOOP_DETECT").map_or(true, |v| v != "0"));
         let return_token_ids = match body.get("return_token_ids").filter(|v| !v.is_null()) {
             None => false,
             Some(v) => v.as_bool().ok_or_else(|| bad("return_token_ids must be a boolean"))?,
@@ -195,6 +201,9 @@ impl Frontend {
         let rendered_prompt = rendered.map(|text| (text, tokens.clone()));
         let mut frame = text_request(id, &tokens, budget as u32, thinking_budget, end)
             .map_err(|e| bad(e.to_string()))?;
+        if let Some(close) = loop_close {
+            frame.payload[90..94].copy_from_slice(&close.to_le_bytes());
+        }
         let temperature = number(body, "temperature", 1., 0., 2.)?;
         let top_k=body.get("top_k").filter(|value| !value.is_null()).map_or(Ok(20),|value|{
             let invalid=||bad("top_k must be 0 or -1 (disabled) or a positive integer");
@@ -261,7 +270,7 @@ impl Frontend {
                 "return_progress requires stream: true and must be a boolean",
             ));
         }
-        let flags = ignore as u32 | ((progress as u32) << 1);
+        let flags = ignore as u32 | (1 << 1) | if loop_close.is_some() { 1 << 4 } else { 0 };
         frame.payload[82..86].copy_from_slice(&flags.to_le_bytes());
         frame.payload[8] = match body.get("priority").map_or(Ok("normal"), |v| {
             v.as_str().ok_or_else(|| bad("priority must be foreground, normal, or background"))
@@ -306,6 +315,7 @@ impl Frontend {
             answer_only,
             prompt_token_ids,
             rendered_prompt,
+            client_progress: progress,
         })
     }
 }
@@ -543,5 +553,26 @@ mod tests {
             assert_eq!(reasoning, "careful");
             assert_eq!(content, "answer");
         }
+    }
+}
+
+/// 2.8.1 thinking-loop detection for later thinking messages (the engine's ThinkingBudgetState watches the first one):
+/// the same exact rule — the last 32 tokens occurred 16 times within the 4,096 before them, checked every 8 tokens.
+/// A line-level near-duplicate rule was measured and dropped: the observed reopened loop was a
+/// paraphrase loop its lines were only 0.7-0.8 similar, and a threshold loose enough to catch it fired on normal
+/// thinking. Paraphrase loops are 2.8.2 calibration work.
+#[derive(Default)]
+pub struct LoopWindow { ids: Vec<u32>, since: u32 }
+impl LoopWindow {
+    const W: usize = 32; const H: usize = 4096; const K: usize = 16; const STRIDE: u32 = 8;
+    pub fn push(&mut self, token: u32) -> bool {
+        self.ids.push(token); self.since += 1;
+        if self.since < Self::STRIDE { return false; }
+        self.since = 0;
+        if self.ids.len() > 2 * (Self::H + Self::W) { self.ids.drain(..self.ids.len() - (Self::H + Self::W)); }
+        let n = self.ids.len();
+        if n < 2 * Self::W { return false; }
+        let start = n - Self::W; let window = &self.ids[start..];
+        (start.saturating_sub(Self::H)..start).filter(|&i| self.ids[i] == window[0] && &self.ids[i..i + Self::W] == window).count() >= Self::K
     }
 }

@@ -89,7 +89,8 @@ std::string modelStatusJson(const ModelMemoryProfile &model) {
       << "\"runtime_overhead_reserve_bytes\":"
       << model::kRuntimeOverheadReserveBytes << ','
       << "\"ane_ffn_bytes\":" << model.footprint.aneFfnBytes << ','
-      << "\"state_staging_bytes\":" << model.footprint.stateStagingBytes << "}}";
+      << "\"state_staging_bytes\":" << model.footprint.stateStagingBytes << ','
+      << "\"released_reserve_bytes\":" << model.footprint.releasedReserveBytes << "}}";
   return out.str();
 }
 
@@ -142,7 +143,7 @@ uint64_t ModelMemoryProfile::fixedRuntimeBytes() const {
            footprint.elasticPrefill ? 0 : footprint.runtime.sharedPrefillPlannedAllocatedBytes,
            footprint.runtime.sharedDecodePlannedAllocatedBytes,
            model::kPipelineReserveBytes, model::kRuntimeOverheadReserveBytes,
-           footprint.stateStagingBytes, footprint.aneFfnBytes}) {
+           footprint.stateStagingBytes, footprint.aneFfnBytes, footprint.releasedReserveBytes}) {
     if (!checkedAdd(result, value, result)) {
       throw std::overflow_error("fixed runtime cost overflow");
     }
@@ -169,6 +170,7 @@ std::string EngineMemoryBreakdown::toStatusJson() const {
       << "\"runtime_overhead_reserve_bytes\":" << runtimeOverheadReserveBytes
       << ',' << "\"ane_ffn_bytes\":" << aneFfnBytes << ','
       << "\"state_staging_bytes\":" << stateStagingBytes << ','
+      << "\"released_reserve_bytes\":" << releasedReserveBytes << ','
       << "\"fixed_runtime_bytes\":" << fixedRuntimeBytes << ','
       << "\"dynamic_budget_bytes\":" << dynamicBudgetBytes << ','
       << "\"kv_page_tokens\":" << kvPageTokens << ','
@@ -287,6 +289,7 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   breakdown.runtimeOverheadReserveBytes = model::kRuntimeOverheadReserveBytes;
   breakdown.stateStagingBytes = model.footprint.stateStagingBytes;
   breakdown.aneFfnBytes = model.footprint.aneFfnBytes;
+  breakdown.releasedReserveBytes = model.footprint.releasedReserveBytes;
   breakdown.kvPageTokens = kv::kPageTokens;
 
   if (auto error = device.validationError()) {

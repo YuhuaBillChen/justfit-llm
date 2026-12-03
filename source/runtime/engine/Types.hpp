@@ -76,6 +76,9 @@ enum class LaneOutcome : uint8_t {
   // A lone lane that cannot fit even after every cached prefix went:
   // retrying the same request fails the same way.
   CapacityExhausted,
+  // A started lone request whose memory wait ran out: no other request held
+  // memory it could give back, so retrying it unchanged fails the same way.
+  ContextExceedsMemory,
   ModelResultInvalid,
   InvalidMask,
   // The server left a token-mask request unanswered (Engine.cpp's limit).
@@ -98,6 +101,8 @@ laneOutcomeWire(LaneOutcome outcome) noexcept {
     return {"resource_timeout", true};
   case LaneOutcome::CapacityExhausted:
     return {"capacity_exhausted", false};
+  case LaneOutcome::ContextExceedsMemory:
+    return {"context_exceeds_memory", false};
   case LaneOutcome::ModelResultInvalid:
     return {"model_result_invalid", false};
   case LaneOutcome::InvalidMask:

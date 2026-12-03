@@ -1,7 +1,7 @@
 //! Owned native generations, recovery and stale-callback fencing.
 use super::{failed,u32_at,u64_at,Admission};
 use crate::{ApiError,Result};
-use justfit_native_client_prototype::{cancel,read_frame,write_frame,Frame,READY,START,DONE,ERROR,STATUS};
+use justfit_native_client_prototype::{cancel,read_frame,write_frame,Frame,READY,START,DONE,ERROR,STATUS,PROGRESS,TOKENS};
 use super::quarantine::{self, Fingerprint, Quarantine};
 use serde_json::{json,Value};
 use std::{collections::HashMap,io::{self,Write},os::fd::AsRawFd,process::{Child,ChildStdin,ChildStdout,Stdio},sync::{atomic::{AtomicBool,AtomicU64,AtomicU8,Ordering},Arc,Mutex,Condvar,mpsc as sync_mpsc},time::{Duration,Instant}};
@@ -40,7 +40,8 @@ impl Write for Pipe {
 pub(super) struct Ready {pub lanes:u32,pub context:u32,pub vision:bool}
 #[derive(Default)]
 pub(super) struct Terminal {pub state:AtomicU8,pub error:Mutex<Option<ApiError>>}
-struct Pending {_permit:OwnedSemaphorePermit,kind:u16,terminal:Arc<Terminal>,fingerprint:Option<Fingerprint>,started:bool}
+// prompt, processed and generated: how far a generation got (Progress and Tokens events), for a failure message.
+struct Pending {_permit:OwnedSemaphorePermit,kind:u16,terminal:Arc<Terminal>,fingerprint:Option<Fingerprint>,started:bool,prompt:u32,processed:u32,generated:u32}
 type Hook=Box<dyn Fn()+Send+Sync>;
 #[derive(Default)]
 struct Recovery {failures:u32,due:Option<Instant>,fatal:Option<String>,last_error:Option<String>,ready_at:Option<Instant>,restarts:u64}
@@ -106,7 +107,8 @@ impl Inner {
             }
             let mut routes=self.routes.lock().unwrap();
             if routes.contains_key(&id){return Err(ApiError(503,"native request capacity exhausted".into(),"frontend_overloaded".into()))}
-            routes.insert(id,sender);self.pending.lock().unwrap().insert(id,Pending{_permit:permit,kind:frame.kind,terminal,fingerprint,started:false});drop(routes);
+            let prompt=if frame.kind==1{u32_at(&frame.payload,30).unwrap_or(0)}else{0};
+            routes.insert(id,sender);self.pending.lock().unwrap().insert(id,Pending{_permit:permit,kind:frame.kind,terminal,fingerprint,started:false,prompt,processed:0,generated:0});drop(routes);
             write_frame(writer.as_mut().ok_or_else(||self.terminal_error())?,frame).map_err(|e|failed(e.to_string())).map(|()|self.trace.record(epoch,"client_to_engine",frame))
         };
         if result.is_err(){self.fail(epoch,"native write failed",false);return Err(self.terminal_error())}result
@@ -154,6 +156,7 @@ impl Inner {
     pub fn fail(&self,epoch:u64,message:&str,immutable:bool) {
         let _fencing=self.fencing.lock().unwrap();
         if epoch!=self.epoch()||!self.healthy.swap(false,Ordering::AcqRel){return}
+        let mut exit_signal=None;
         // Attribute only a real fault-signal exit observed before our cleanup
         // kills the child. SIGKILL/SIGTERM, timeouts and memory refusals do not
         // count. On EOF allow a dying child a bounded moment to become waitable.
@@ -166,11 +169,18 @@ impl Inner {
                 if message!="native protocol reached EOF"||Instant::now()>=until {break None}
                 std::thread::sleep(Duration::from_millis(1));
             };
+            exit_signal=signal;
             if quarantine::fault_signal(signal) {
                 let started=self.pending.lock().unwrap().values().filter(|p|p.started).filter_map(|p|p.fingerprint).collect::<Vec<_>>();
                 self.quarantine.lock().unwrap().after_fault(&started);
             }
         }
+        // Read before the snapshot is marked not ready below: the engine was
+        // stopped from outside (macOS, a memory guard) or exited while its last
+        // status showed the Mac short of memory.
+        let short_of_memory=!self.stopping()&&!immutable&&!quarantine::fault_signal(exit_signal)
+            &&(message=="native protocol reached EOF"||message.starts_with("native protocol failed"))
+            &&self.snapshot.lock().unwrap().as_ref().is_some_and(|(when,status)|when.elapsed()<=STATUS_WAIT&&memory_was_short(status));
         self.capture_trace(epoch,message);
         self.epoch.fetch_add(1,Ordering::AcqRel);
         if let Some((_,status))=self.snapshot.lock().unwrap().as_mut(){status["ready"]=json!(false)}
@@ -182,10 +192,15 @@ impl Inner {
         if graceful {if let Ok(mut writer)=self.writer.try_lock(){writer.take();}}
         self.stop_child(graceful);self.writer.lock().unwrap().take();
         let error=self.terminal_error();
-        for (_,pending) in self.pending.lock().unwrap().drain(){*pending.terminal.error.lock().unwrap()=Some(error.clone());pending.terminal.state.store(2,Ordering::Release)}
+        let memory=short_of_memory&&error.2=="runtime_unavailable";
+        let mut errors=HashMap::new();
+        for (id,pending) in self.pending.lock().unwrap().drain(){
+            let error=if memory&&pending.kind==1{insufficient_memory(&pending)}else{error.clone()};
+            *pending.terminal.error.lock().unwrap()=Some(error.clone());pending.terminal.state.store(2,Ordering::Release);errors.insert(id,error);
+        }
         self.cancelled.lock().unwrap().clear();
         self.unanswered.lock().unwrap().take();
-        for (_,sender) in self.routes.lock().unwrap().drain(){let _=sender.try_send(Err(error.clone()));}
+        for (id,sender) in self.routes.lock().unwrap().drain(){let _=sender.try_send(Err(errors.remove(&id).unwrap_or_else(||error.clone())));}
         self.changed.notify_all();
     }
     fn record_failure(&self,message:&str,immutable:bool) {
@@ -249,6 +264,12 @@ impl Inner {
             let Ok(id)=id else{self.fail(epoch,"native event has no request id",false);break};
             if frame.kind==START {
                 if let Some(p)=self.pending.lock().unwrap().get_mut(&id) {p.started=p.kind==1;}
+            }
+            if frame.kind==PROGRESS||frame.kind==TOKENS {
+                if let Some(p)=self.pending.lock().unwrap().get_mut(&id) {
+                    if frame.kind==PROGRESS {if let Ok(n)=u32_at(&frame.payload,8){p.processed=p.processed.max(n)}}
+                    else if let (Ok(offset),Ok(count))=(u32_at(&frame.payload,8),u32_at(&frame.payload,12)){p.generated=offset.saturating_add(count);p.processed=p.prompt;}
+                }
             }
             if frame.kind==ERROR&&(id==0||super::request_error(&frame.payload).0==502){self.fail(epoch,"native reported a fatal or malformed error",false);break}
             if [DONE,STATUS,ERROR].contains(&frame.kind){self.finish(id)}
@@ -337,6 +358,24 @@ pub(super) fn launch_cancellable(command:&[String],limit:usize,stop_requested:Ar
     Ok((core,ready))
 }
 
+// The native status (schema 6) when the engine was last seen: the system under
+// memory pressure, KV growth refused, or a request suspended for memory.
+fn memory_was_short(status:&Value)->bool {
+    matches!(status["memory_pressure"].as_str(),Some("warning"|"critical"))
+        ||status["memory_governor"]["growth_allowed"]==json!(false)
+        ||status["admission"]["suspended"].as_u64().is_some_and(|n|n>0)
+}
+fn thousands(n:u32)->String {
+    let digits=n.to_string();let mut out=String::new();
+    for (i,c) in digits.chars().enumerate(){if i>0&&(digits.len()-i)%3==0{out.push(',')}out.push(c)}out
+}
+fn insufficient_memory(p:&Pending)->ApiError {
+    let position=if p.generated>0 {format!("after the {} prompt tokens and {} generated tokens",thousands(p.prompt),thousands(p.generated))}
+        else if p.started&&p.processed>0 {format!("after processing {} of {} prompt tokens",thousands(p.processed.min(p.prompt)),thousands(p.prompt))}
+        else if p.started&&p.prompt>0 {format!("while processing its {}-token prompt",thousands(p.prompt))}
+        else {"before this request started".into()};
+    ApiError(503,format!("this Mac ran out of memory and the inference engine was stopped {position}; the server is restarting it. Retry with a shorter prompt or a lower --max-context, or free memory first (quit other apps; on a MacBook let the display sleep and turn off Apple Intelligence)."),"insufficient_memory".into())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,7 +383,7 @@ mod tests {
     fn old_ticket_retains_its_generation_failure() {
         let core=Inner::for_test();
         let terminal=Arc::new(Terminal::default());
-        core.pending.lock().unwrap().insert(1,Pending{_permit:core.admission.acquire(1).unwrap(),kind:1,terminal:terminal.clone(),fingerprint:None,started:false});
+        core.pending.lock().unwrap().insert(1,Pending{_permit:core.admission.acquire(1).unwrap(),kind:1,terminal:terminal.clone(),fingerprint:None,started:false,prompt:0,processed:0,generated:0});
         core.fail(1,"first",false);assert_eq!(terminal.error.lock().unwrap().as_ref().unwrap().0,503);
         core.record_failure("second",false);core.record_failure("third",false);
         assert_eq!(core.terminal_error().0,500);assert_eq!(terminal.error.lock().unwrap().as_ref().unwrap().0,503);

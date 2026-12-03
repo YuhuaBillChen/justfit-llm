@@ -104,6 +104,12 @@ fn preset(root: &Path,node: &str,small: bool,inkling: bool,model: &Path,port:u16
     if let Some(profile)=profile {environment.insert("JUSTFIT_ANE_VISION_PROFILE".into(),json!(profile));}
     Ok(json!({"config":config,"environment":environment,"cwd":root.join("source")}))
 }
+/// The inherited variables `justfit serve` drops before applying the preset environment: the preset owns every engine
+/// switch. Kept: JUSTFIT_CRASH_TRACE and the documented user switch JUSTFIT_LOOP_DETECT (2.8.1: =0 turns thinking-loop
+/// detection off; dropped, the switch only worked for a frontend started without the CLI).
+fn scrubbed(name: &str) -> bool {
+    (["JUSTFIT_","DASH_","MLX_","APC_","ANE_"].iter().any(|prefix|name.starts_with(prefix)) && !["JUSTFIT_CRASH_TRACE","JUSTFIT_LOOP_DETECT"].contains(&name)) || name=="PYTHONPATH" || name=="PYTHONHOME"
+}
 pub fn run(args: &[String]) -> Result<()> {
     let original_args=args;
     let (filtered,options)=crate::serve_options::Options::parse(args)?;
@@ -257,8 +263,7 @@ pub fn run(args: &[String]) -> Result<()> {
     options.apply(&mut plan,false)?;
     for name in ["cache","ane-meter"] {std::fs::create_dir_all(state.join(name))?;}
     for (name,_) in std::env::vars_os() {
-        let text=name.to_string_lossy();
-        if (["JUSTFIT_","DASH_","MLX_","APC_","ANE_"].iter().any(|prefix|text.starts_with(prefix)) && text!="JUSTFIT_CRASH_TRACE") || text=="PYTHONPATH" || text=="PYTHONHOME" {std::env::remove_var(name);}
+        if scrubbed(&name.to_string_lossy()) {std::env::remove_var(name);}
     }
     for (name,value) in plan["environment"].as_object().unwrap() {std::env::set_var(name,value.as_str().unwrap());}
     std::env::set_current_dir(root.join("source"))?;
@@ -268,6 +273,14 @@ pub fn run(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_loop_detect_switch_survives_the_environment_scrub() {
+        assert!(!super::scrubbed("JUSTFIT_LOOP_DETECT"));
+        assert!(!super::scrubbed("JUSTFIT_CRASH_TRACE"));
+        for name in ["JUSTFIT_TREE","INKLING_X_UNUSED_BY_SCRUB_TEST","DASH_APC_DIR","MLX_X","APC_X","ANE_X","PYTHONPATH","PYTHONHOME"] {
+            assert_eq!(super::scrubbed(name), !name.starts_with("INKLING_"), "{name}");
+        }
+    }
     #[test]
     fn gguf_models_report_their_own_name() {
         assert_eq!(super::gguf_name("/models/Ternary-Bonsai-2-27B-PTQ1_0.gguf"),"Ternary-Bonsai-2-27B-PTQ1_0");

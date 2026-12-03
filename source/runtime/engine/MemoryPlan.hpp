@@ -48,6 +48,9 @@ struct ModelMemoryFootprint final {
   // A finished request's parked state, held while the next turn that
   // adopts it starts its own lane (JUSTFIT_PARKED); zero without parking.
   uint64_t adoptedStateBytes = 0;
+  // Bytes a loader released after loading (Inkling's F32 originals of its BF16 shadows, an arena it serves from
+  // its activation heap), still counted as fixed: the plan and the governor stay as before the release, and the freed memory is margin, not KV.
+  uint64_t releasedReserveBytes = 0;
 };
 
 struct ModelMemoryProfile final {
@@ -127,6 +130,7 @@ struct EngineMemoryBreakdown {
   uint64_t runtimeOverheadReserveBytes = 0;
   uint64_t aneFfnBytes = 0;
   uint64_t stateStagingBytes = 0;
+  uint64_t releasedReserveBytes = 0;
   uint64_t fixedRuntimeBytes = 0;
 
   // All lanes' state, cached composite states, and KV extents grow from this

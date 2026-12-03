@@ -197,11 +197,13 @@ public:
       entry.maxNewTokens = request.maxNewTokens;
       // Inkling's thinking is a message: the frontend passes <|end_message|>
       // as the close token, and the model then opens its answer message.
-      entry.thinkingBudget = {request.thinkingBudgetTokens, request.thinkingEndTokenId, false};
+      entry.thinkingBudget = {.budget = request.thinkingBudgetTokens, .endToken = request.thinkingEndTokenId, .closed = false,
+                         .loop = (request.flags & RequestThinkingLoopDetect) != 0};
       if ((entry.thinkingBudget.budget && (uint64_t{entry.thinkingBudget.budget} + 1 >= entry.maxNewTokens ||
                                            !entry.thinkingBudget.endToken ||
                                            entry.thinkingBudget.endToken >= core_.config().vocabUnpadded)) ||
-          (!entry.thinkingBudget.budget && entry.thinkingBudget.endToken)) {
+          (!entry.thinkingBudget.budget && entry.thinkingBudget.endToken && !entry.thinkingBudget.loop) ||
+      (entry.thinkingBudget.loop && (!entry.thinkingBudget.endToken || entry.thinkingBudget.endToken >= core_.config().vocabUnpadded))) {
         throw std::invalid_argument("invalid thinking budget or end token");
       }
       entry.sampling = request.sampling;
@@ -2127,6 +2129,7 @@ ModelMemoryPlan plannedInklingMemory(const LoadedModel &model, kv::Format format
 }
 
 uint64_t inklingWeightBytes(const inkling::InklingCore &core) noexcept { return core.weightBytes(); }
+uint64_t inklingReleasedBytes(const inkling::InklingCore &core) noexcept { return core.releasedBytes(); }
 
 uint64_t inklingStateBytes(const inkling::InklingCore &core, kv::Format format) noexcept {
   return core.laneSnapshotBytes(format);

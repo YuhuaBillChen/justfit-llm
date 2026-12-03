@@ -631,11 +631,13 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const Qu
   if (!weights.isFloat() || !rows || !n || n % 8 || !k || k % 8 || outOffset + uint64_t{n} > outStride ||
       (accelerator && (rows < 16 || k % 32)))
     throw std::invalid_argument("invalid float projection");
-  requireBytes(weights.plane0, uint64_t{n} * k * sizeof(float), "float projection weight");
+  requireBytes(weights.plane0, uint64_t{n} * k * (weights.bf16Values ? 2 : sizeof(float)), "float projection weight");
+  const char *bw = weights.bf16Values ? "_bw" : "";
   requireBytes(input, uint64_t{rows} * k * 2, "float projection input");
   requireBytes(output, rowBytes(rows, outStride, uint64_t{outOffset} + n, elementBytes(type)), "float projection output");
   static const int floatPf = std::getenv("INKLING_FLOAT_PREFILL") ? std::atoi(std::getenv("INKLING_FLOAT_PREFILL")) : 0;
   if (!accelerator && floatPf > 0 && rows >= 64) {
+    if (weights.bf16Values) throw std::invalid_argument("float prefill tiles take F32 weights");
     const bool use64 = floatPf == 2 && n >= 64;
     const std::string kernel = std::string(use64 ? "gguf_float_pf64_" : "gguf_float_pf32_") +
                                (type == FloatOutput::Float32 ? "f32" : "bf16");
@@ -647,13 +649,13 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const Qu
   }
   static const bool floatShortK = std::getenv("INKLING_FLOAT_SHORTK") && std::atoi(std::getenv("INKLING_FLOAT_SHORTK")) == 1;
   if (!accelerator && floatShortK && k / 8 <= 16) {
-    graph.add(type == FloatOutput::Float32 ? "gguf_float_sk_f32" : "gguf_float_sk_bf16",
+    graph.add(std::string(type == FloatOutput::Float32 ? "gguf_float_sk_f32" : "gguf_float_sk_bf16") + bw,
               {std::move(input), weights.plane0, std::move(output)}, GgufFloatParams{rows, k, n, outStride, outOffset},
               metal::DispatchSize{(n / 8 + 15) / 16, (rows + 31) / 32, 1}, {512u, 1, 1});
     return;
   }
   const std::string kernel = std::string(accelerator ? "gguf_float_na_" : "gguf_float_") +
-                             (type == FloatOutput::Float32 ? "f32" : "bf16");
+                             (type == FloatOutput::Float32 ? "f32" : "bf16") + bw;
   const metal::DispatchSize grid = accelerator ? metal::DispatchSize{(n + 31) / 32, (rows + 63) / 64, 1}
                                                : metal::DispatchSize{n / 8, (rows + 31) / 32, 1};
   graph.add(kernel, {std::move(input), weights.plane0, std::move(output)},

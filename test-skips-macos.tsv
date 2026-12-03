@@ -1,0 +1,13 @@
+actual_qualified_model_is_verified_by_the_rust_cli_without_python	requires the M4 qualified real model; full hashing reads all weights
+ane_bundle::tests::pinned_https_index_installs_two_tiers_and_rejects_bad_sets_before_install	requires the M4 controlled TLS file fixture
+ane_bundle::tests::public_cli_installs_both_native_tiers_without_python	requires the current built Rust CLI on M4
+download::https_contract::owned_partial_range_resume_and_server_failures	requires the M4 controlled TLS range fixture
+download::https_contract::pinned_https_transfer_contract	requires the M4 controlled TLS fixture
+download::https_contract::real_hub_parallel_download_resumes_after_interruption	downloads 3.8 GB from the real Hugging Face Hub
+model_install::snapshot_contract::https_api_manifest_and_all_artifacts_resume_without_python	requires the M4 controlled HTTPS Hub fixture
+named_default_and_tool_template_loaded_without_jinja_file	needs JUSTFIT_TEST_TOKENIZER (an Inkling or Qwen tokenizer directory); the release gate sets it and runs --include-ignored
+native_libraries::upstream_download_contract::pinned_upstream_pdfium_download_has_no_python_wheel_input	requires M4 HTTPS access to the pinned upstream release
+pdf_file_schema_is_validated_before_rendering	needs JUSTFIT_TEST_TOKENIZER (an Inkling or Qwen tokenizer directory); the release gate sets it and runs --include-ignored
+pdf_invalid_base64_matches_released_error_before_rendering	needs JUSTFIT_TEST_TOKENIZER (an Inkling or Qwen tokenizer directory); the release gate sets it and runs --include-ignored
+rejecting_template_patched_without_python	needs JUSTFIT_TEST_TOKENIZER (an Inkling or Qwen tokenizer directory); the release gate sets it and runs --include-ignored
+unsupported_skip_construct_is_preserved	needs JUSTFIT_TEST_TOKENIZER (an Inkling or Qwen tokenizer directory); the release gate sets it and runs --include-ignored

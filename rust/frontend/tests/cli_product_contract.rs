@@ -9,6 +9,7 @@ impl Fixture{
 impl Drop for Fixture{fn drop(&mut self){std::fs::remove_dir_all(&self.0).unwrap();}}
 fn cli()->Command{let binary=std::env::var_os("JUSTFIT_TEST_PRODUCT_CLI").unwrap_or_else(||env!("CARGO_BIN_EXE_justfit-rs").into());let mut command=Command::new(binary);command.env("PATH","");command}
 #[test]
+#[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native build and inference require an Apple silicon Mac")]
 fn doctor_is_native_and_checks_optional_metal_without_python(){
  let fixture=Fixture::new();let tools=fixture.0.join("Metal tools");std::fs::create_dir(&tools).unwrap();for name in ["metal","metallib"]{std::fs::write(tools.join(name),b"existence fixture, never executed").unwrap();}
  let output=cli().arg("doctor").output().unwrap();assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));let value:serde_json::Value=serde_json::from_slice(&output.stdout).unwrap();assert_eq!(value["native_platform_supported"],true);assert_eq!(value["dependencies_ok"],true);assert!(value["metal_tools"].as_object().unwrap().is_empty());
@@ -22,11 +23,14 @@ fn serve_accepts_build_options_without_dry_run_side_effects(){
  for jobs in ["0","-1","bad"]{let absent=fixture.0.join("must-not-create");let output=cli().args(["serve","--project"]).arg(&absent).args(["--node","m4","--jobs",jobs]).output().unwrap();assert_eq!(output.status.code(),Some(2));assert!(!absent.exists());}
 }
 #[test]
+#[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native build and inference require an Apple silicon Mac")]
 fn missing_runtime_enters_rust_build_before_model_installation(){
  let fixture=Fixture::new();let root=fixture.project();let absent=fixture.0.join("missing-metal-tools");for stale in [false,true]{if stale{std::fs::write(root.join("build-receipt.json"),b"{broken old receipt").unwrap();}let output=cli().args(["serve","--project"]).arg(&root).args(["--node","m4","--model","owner/not-downloaded","--jobs","2","--metal-bin"]).arg(&absent).output().unwrap();assert_eq!(output.status.code(),Some(2));assert!(String::from_utf8_lossy(&output.stderr).contains("Metal toolchain directory unavailable"),"{}",String::from_utf8_lossy(&output.stderr));assert!(!root.join("local-state/models").exists());}
 }
 #[test]
+#[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: native build and inference require an Apple silicon Mac")]
 fn build_defaults_to_reference_user_workspace(){
- let fixture=Fixture::new();let root=fixture.0.join("Library/Application Support/JustFit").join("2.5.0.dev1");std::fs::create_dir_all(&root).unwrap();std::fs::write(root.join("guard"),b"preserve owner source").unwrap();std::fs::write(root.join("package-manifest.json"),serde_json::to_vec(&serde_json::json!({"guard":"0".repeat(64)})).unwrap()).unwrap();
+ // the workspace of the CLI's own version (the test had a stale 2.5.0.dev1)
+ let fixture=Fixture::new();let version=String::from_utf8(cli().arg("--version").output().unwrap().stdout).unwrap().trim().to_string();let root=fixture.0.join("Library/Application Support/JustFit").join(version);std::fs::create_dir_all(&root).unwrap();std::fs::write(root.join("guard"),b"preserve owner source").unwrap();std::fs::write(root.join("package-manifest.json"),serde_json::to_vec(&serde_json::json!({"guard":"0".repeat(64)})).unwrap()).unwrap();
  let output=cli().env("HOME",&fixture.0).args(["build","--metal-bin","/not-reached"]).output().unwrap();assert_eq!(output.status.code(),Some(2));assert!(String::from_utf8_lossy(&output.stderr).contains("source digest mismatch: guard"),"{}",String::from_utf8_lossy(&output.stderr));assert_eq!(std::fs::read(root.join("guard")).unwrap(),b"preserve owner source");
 }

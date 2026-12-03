@@ -365,10 +365,12 @@ std::optional<ProtocolIssue> validateRequest(const RequestFrame &request,
   if (auto error = request.sampling.validationError()) {
     return invalid(IssueCode::InvalidSampling, std::string(*error));
   }
+  const bool loopDetect = (request.flags & RequestThinkingLoopDetect) != 0;
   if ((request.thinkingBudgetTokens &&
        (!request.thinkingEndTokenId || scoring ||
         uint64_t{request.thinkingBudgetTokens} + 1 >= request.logicalMaxOutputTokens)) ||
-      (!request.thinkingBudgetTokens && request.thinkingEndTokenId)) {
+      (!request.thinkingBudgetTokens && request.thinkingEndTokenId && !loopDetect) ||
+      (loopDetect && (!request.thinkingEndTokenId || scoring))) {
     return invalid(IssueCode::InvalidCount,
                    "thinking budget requires an end token and final-answer capacity");
   }

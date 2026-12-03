@@ -286,6 +286,11 @@ bool Engine::tick(double now) {
       active.resourceWait.earlierLaneWorkMilliseconds = now;
     const double deadline = resourceDeadline(active);
     if (!active.finalized && deadline > 0.0 && now >= deadline) {
+      if (aloneHoldingMemory(id) && active.suspendedDone > 0) {
+        settle(active, {LaneOutcome::ContextExceedsMemory, contextExceedsMemoryMessage(active)});
+        progressed = true;
+        continue;
+      }
       std::string message = "memory did not become available within the resource wait limit";
       if (active.resourceWait.allocationFailure == metal::AllocationFailure::HostPressure)
         message += ": macOS is short of memory; close memory-heavy applications";
@@ -1515,6 +1520,35 @@ bool Engine::preemptBelow(RequestPriority priority, double now) {
   ++counters_.prioritySuspensions;
   signalResourceProgress();
   return true;
+}
+
+// No other request holds memory it could give back: none is resident, and
+// none was suspended part-way (its replay would claim memory again).
+bool Engine::aloneHoldingMemory(uint64_t requestId) const {
+  return std::none_of(requests_.begin(), requests_.end(), [&](const auto &entry) {
+    return entry.first != requestId && (entry.second.lane || entry.second.suspendedDone > 0);
+  });
+}
+
+static std::string withThousands(uint64_t value) {
+  std::string digits = std::to_string(value), out;
+  for (size_t i = 0; i < digits.size(); ++i) {
+    if (i && (digits.size() - i) % 3 == 0)
+      out += ',';
+    out += digits[i];
+  }
+  return out;
+}
+
+std::string Engine::contextExceedsMemoryMessage(const Request &active) const {
+  const uint64_t prompt = active.exactTokens.size();
+  const uint64_t done = active.suspendedDone;
+  std::string message = "the prompt does not fit in the memory this Mac has available: stopped after ";
+  if (done <= prompt)
+    message += "processing " + withThousands(done) + " of " + withThousands(prompt) + " prompt tokens";
+  else
+    message += "its " + withThousands(prompt) + "-token prompt and " + withThousands(done - prompt) + " generated tokens";
+  return message;
 }
 
 bool Engine::anotherResident(uint64_t requestId) const {

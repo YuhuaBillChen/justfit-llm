@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "product": "JustFit",
-  "version": "2.8.0",
+  "version": "2.8.1",
   "platform": "macOS 27 or later, arm64",
   "native_binaries": {
     "source/build/justfit-engine": "C++/Objective-C++ engine built from source/runtime with the Xcode toolchain",
@@ -12,5 +12,5 @@
     "source/build/libpdfium.dylib": "Prebuilt PDFium, see config/native-libraries.json"
   },
   "signing": "The JustFit native binaries and libraries are signed with Developer ID Application team 68M2VQ7A96 and a secure timestamp; they are not notarized. PDFium keeps its upstream ad-hoc signature.",
-  "hashes": "runtime/runtime.zip carries runtime.json with the SHA-256 of every native output; package-manifest.json pins every packaged file."
+  "hashes": "runtime/runtime.zip carries runtime.json with the SHA-256 of every native output; package-manifest.json pins every packaged file except the short package README."
 }

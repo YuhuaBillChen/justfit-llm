@@ -592,7 +592,7 @@ void NativeRuntime::completed(uint64_t requestId, EngineFinishReason reason,
 void NativeRuntime::failed(uint64_t requestId, LaneOutcome outcome,
                            std::string message) {
   const LaneOutcomeWire wire = laneOutcomeWire(outcome);
-  if (outcome == LaneOutcome::CapacityExhausted)
+  if (outcome == LaneOutcome::CapacityExhausted || outcome == LaneOutcome::ContextExceedsMemory)
     config_.metrics->capacityFailed();
   requestError(requestId, std::string(wire.code), std::move(message),
                wire.retryable);

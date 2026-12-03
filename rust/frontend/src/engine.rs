@@ -35,8 +35,14 @@ fn request_error(p: &[u8]) -> ApiError {
         if code == "deadline_exceeded" {
             return Ok(ApiError(504, message, "request_timeout".into()));
         }
+        // A lone request that cannot fit, under the engine's limit or after
+        // waiting out the Mac's memory pressure: retrying it unchanged fails
+        // the same way, so clients get the context-length error they shorten for.
         if code == "capacity_exhausted" {
-            return Ok(ApiError(400,format!("the request does not fit in the memory this server may use, even after every cached prefix was evicted; restart the server with a larger --max-memory or a smaller --max-context ({message})"),code));
+            return Ok(ApiError(400,format!("the request does not fit in the memory this server may use, even after every cached prefix was evicted; restart the server with a larger --max-memory or a smaller --max-context ({message})"),"context_length_exceeded".into()));
+        }
+        if code == "context_exceeds_memory" {
+            return Ok(ApiError(400,format!("{message}; shorten the conversation, start the server with a lower --max-context, or free memory first (quit other apps; on a MacBook let the display sleep and turn off Apple Intelligence)"),"context_length_exceeded".into()));
         }
         let status = if p[1] != 0 {
             503

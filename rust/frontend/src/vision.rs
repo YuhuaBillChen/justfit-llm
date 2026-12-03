@@ -482,6 +482,7 @@ impl Vision {
             *driver.metrics.lock().unwrap() = metrics;
             let stop = serde_json::from_value(value["stop"].clone())
                 .map_err(|_| failed("invalid stop list"))?;
+            let frame_progress = frame.payload.get(82..86).is_some_and(|f| f[0] & 2 != 0);
             Ok(Prepared {
                 received_at: None,
                 frame,
@@ -510,6 +511,7 @@ impl Vision {
             answer_only: false,
             prompt_token_ids: None,
             rendered_prompt: None,
+            client_progress: frame_progress,
             })
         });
         let result = crate::deadline::wait(remaining, job)

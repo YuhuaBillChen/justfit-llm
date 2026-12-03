@@ -87,6 +87,14 @@ struct QuantizedSegment final {
                                                metal::MetalBuffer values) {
     return {std::move(values), {}, {}, outputSize, inputSize, 0, kFloat32};
   }
+  // A float segment whose plane0 holds an exact BF16 copy of F32 weights (every value's low 16 bits zero), read
+  // by the *_bw kernels, which widen each weight to the same float.
+  [[nodiscard]] static QuantizedSegment floatsBf16(uint32_t outputSize, uint32_t inputSize,
+                                                   metal::MetalBuffer values) {
+    QuantizedSegment s = floats(outputSize, inputSize, std::move(values));
+    s.bf16Values = true;
+    return s;
+  }
 
   metal::MetalBuffer plane0;
   metal::MetalBuffer plane1;
@@ -95,6 +103,7 @@ struct QuantizedSegment final {
   uint32_t inputSize = 0;
   uint32_t columnOffset = 0;
   uint32_t formatId = kFloat32;
+  bool bf16Values = false;
 
   [[nodiscard]] bool isFloat() const noexcept { return formatId == kFloat32; }
   // The plane geometry of a quantized segment.

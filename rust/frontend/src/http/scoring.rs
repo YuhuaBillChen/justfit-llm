@@ -60,6 +60,7 @@ pub(super) async fn execute(
         answer_only: false,
         prompt_token_ids: None,
         rendered_prompt: None,
+        client_progress: false,
     };
     prepared.frame.payload[8] = priority;
     prepare_deadline(&mut prepared, received)?;

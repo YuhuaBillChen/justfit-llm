@@ -30,6 +30,7 @@ impl Fixture {
 }
 impl Drop for Fixture{fn drop(&mut self){fs::remove_dir_all(&self.base).unwrap();}}
 #[test]
+#[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: the native runtime installs only on macOS arm64")]
 fn installs_all_outputs_and_receipt_without_python() {
     let fixture=Fixture::new();let archive=fixture.archive("valid");let result=fixture.install(&archive,&sha(&fs::read(&archive).unwrap()));
     assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
@@ -48,6 +49,7 @@ fn wrong_pin_escape_and_bad_member_hash_preserve_owner_outputs() {
     }
 }
 #[test]
+#[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: the native runtime installs only on macOS arm64")]
 fn corrupt_crc_and_symlink_destination_cannot_publish() {
     let fixture=Fixture::new();let owner=fixture.owner_file();let archive=fixture.archive("crc");let mut bytes=fs::read(&archive).unwrap();let at=bytes.windows(b"runtime-test-data".len()).position(|p|p==b"runtime-test-data").unwrap();bytes[at]^=1;fs::write(&archive,&bytes).unwrap();
     assert!(!fixture.install(&archive,&sha(&bytes)).status.success());assert_eq!(fs::read(owner).unwrap(),b"owner data");
@@ -56,6 +58,8 @@ fn corrupt_crc_and_symlink_destination_cannot_publish() {
 }
 
 #[test]
+
+#[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: the native runtime installs only on macOS arm64")]
 fn serve_installs_runtime_then_replaces_bootstrap_without_repeating_install() {
     let fixture=Fixture::new();
     let project=PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
@@ -96,6 +100,7 @@ fn bundled_descriptor_is_optional_but_invalid_metadata_never_mutates_runtime(){
     let packed=payload.join("runtime/runtime.zip");fs::rename(&packed,payload.join("owner-runtime.zip")).unwrap();std::os::unix::fs::symlink(payload.join("owner-runtime.zip"),&packed).unwrap();assert!(install_bundled(&fixture.root,&payload).is_err());assert_eq!(fs::read(owner).unwrap(),b"owner data");
 }
 #[test]
+#[cfg_attr(not(all(target_os="macos",target_arch="aarch64")),ignore="requires macOS arm64: the native runtime installs only on macOS arm64")]
 fn serve_uses_bundled_runtime_without_compilers_or_install_flags(){
     let fixture=Fixture::new();let archive=fixture.archive("self-exec");let payload=bundled(&fixture,&archive);fs::create_dir(payload.join("bin")).unwrap();
     let source=std::env::var_os("JUSTFIT_TEST_BUNDLED_CLI").unwrap_or_else(||env!("CARGO_BIN_EXE_justfit-rs").into());let exe=payload.join("bin/justfit");fs::copy(source,&exe).unwrap();

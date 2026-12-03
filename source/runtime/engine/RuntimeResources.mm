@@ -454,6 +454,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                      ? config.model.stateLayout.cachedBytes() : 0;
         }(),
     };
+    footprint.releasedReserveBytes = loaded.inkling ? model::inklingReleasedBytes(*loaded.inkling) : 0;
     ModelMemoryProfile modelProfile{
         loaded.name(), loaded.maximumContextTokens(),
         loaded.targetKvLayout(kvFormat), footprint};
@@ -487,8 +488,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // split only moves bytes from KV to fixed runtime memory, so the governor
     // is the same with it or without.
     auto memoryGovernor = std::make_unique<MemoryGovernor>(
-        *backend, memoryPlan.breakdown().hardBudgetBytes, hostReserveBytes, config.hostAvailableMemory,
-        memoryPlan.breakdown().pipelineReserveBytes + memoryPlan.breakdown().runtimeOverheadReserveBytes);
+        *backend, memoryPlan.breakdown().hardBudgetBytes,
+        hostReserveBytes + memoryPlan.breakdown().releasedReserveBytes, config.hostAvailableMemory,
+        memoryPlan.breakdown().pipelineReserveBytes + memoryPlan.breakdown().runtimeOverheadReserveBytes +
+            memoryPlan.breakdown().releasedReserveBytes);
     if (config.memoryPressure)
       memoryGovernor->setPressure(config.memoryPressure());
     logLine("Kernel policy for GPU family ", device.appleGpuFamily,

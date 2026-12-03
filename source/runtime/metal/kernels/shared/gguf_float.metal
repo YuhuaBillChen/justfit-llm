@@ -77,26 +77,28 @@ static_assert(gguf_float::kSplits >= gguf_float::kFragments, "simdgroup f reduce
 GGUF_FLOAT_KERNEL(gguf_float_bf16, bfloat, float)
 GGUF_FLOAT_KERNEL(gguf_float_f32, float, float)
 GGUF_FLOAT_KERNEL(gguf_float_f32_bw, float, bfloat)
+GGUF_FLOAT_KERNEL(gguf_float_bf16_bw, bfloat, bfloat)
 #undef GGUF_FLOAT_KERNEL
 
 // Short K (INKLING_FLOAT_SHORTK, input_size / 8 <= kSplits): gguf_float::project's sum without the K split. Simdgroup
 // sg owns output columns [8 (16 tg.x + sg), +8) of rows [32 tg.y, +32); per step one MMA from zero, added in step order.
 namespace gguf_float_sk {
-template <typename T>
-inline void project(device const bfloat *input, device const float *weights, device T *output,
+// W: float, or bfloat for an exact BF16 copy of F32 weights (the same values after widening).
+template <typename T, typename W>
+inline void project(device const bfloat *input, device const W *weights, device T *output,
                     constant GgufFloatParams &p, uint2 tg, uint sg, uint lane) {
   using namespace gguf_float;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint K = p.input_size, group = tg.x * 16 + sg, row0 = tg.y * kRows;
   if (group * 8 >= p.output_size) return;
   const uint column = group * 8 + l.fn, live = min(kRows, p.rows - row0), steps = K / 8;
-  device const float *w = weights + ulong(column) * K + l.fm;
+  device const W *w = weights + ulong(column) * K + l.fm;
   float2 total[kFragments];
 #pragma unroll
   for (uint f = 0; f < kFragments; ++f) total[f] = float2(0);
   for (uint step = 0; step < steps; ++step) {
     const uint k = step * 8;
-    const float2 b(w[k], w[K + k]);
+    const float2 b(static_cast<float>(w[k]), static_cast<float>(w[K + k]));
 #pragma unroll
     for (uint f = 0; f < kFragments; ++f) {
       if (f * 8 >= live) break;
@@ -121,15 +123,17 @@ inline void project(device const bfloat *input, device const float *weights, dev
 } // namespace gguf_float_sk
 
 // Grid (ceil(output_size / 128), ceil(rows / 32)), 512 threads.
-#define GGUF_FLOAT_SK_KERNEL(Name, T)                                                                             \
-  kernel void Name(device const bfloat *input [[buffer(0)]], device const float *weights [[buffer(1)]],       \
+#define GGUF_FLOAT_SK_KERNEL(Name, T, W)                                                                          \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const W *weights [[buffer(1)]],           \
                    device T *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],                 \
                    uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],     \
                    uint lane [[thread_index_in_simdgroup]]) {                                                 \
-    gguf_float_sk::project<T>(input, weights, output, p, tg, sg, lane);                                       \
+    gguf_float_sk::project<T, W>(input, weights, output, p, tg, sg, lane);                                    \
   }
-GGUF_FLOAT_SK_KERNEL(gguf_float_sk_bf16, bfloat)
-GGUF_FLOAT_SK_KERNEL(gguf_float_sk_f32, float)
+GGUF_FLOAT_SK_KERNEL(gguf_float_sk_bf16, bfloat, float)
+GGUF_FLOAT_SK_KERNEL(gguf_float_sk_f32, float, float)
+GGUF_FLOAT_SK_KERNEL(gguf_float_sk_bf16_bw, bfloat, bfloat)
+GGUF_FLOAT_SK_KERNEL(gguf_float_sk_f32_bw, float, bfloat)
 #undef GGUF_FLOAT_SK_KERNEL
 
 // The same projections on the neural accelerator (ops::FloatTile::NeuralAccelerator), whose matmul takes bf16
@@ -166,16 +170,17 @@ inline ushort3 split(float w) {
 // stay zero); after the barrier each simdgroup with live rows runs the three matmuls, and one past the rows only
 // stages. A simdgroup whose rows cross p.rows computes the 16 rows ending at p.rows instead and stores its own, so no
 // row past the input is read (p.rows >= 16).
-template <typename T>
-inline void project(device bfloat *input, device const float *weights, device T *output,
+// W: float, or bfloat for an exact BF16 copy of F32 weights: a weight is widened to the same float before split().
+template <typename T, typename W>
+inline void project(device bfloat *input, device const W *weights, device T *output,
                     constant GgufFloatParams &p, uint2 tg, ushort sg, ushort lane, threadgroup bfloat *stage) {
   const uint K = p.input_size, steps = K / kStep;
   const uint row0 = tg.y * kRows + sg * kRowsPerSimdgroup, first_row = min(row0, p.rows - kRowsPerSimdgroup);
   const uint col0 = tg.x * kColumns;
   const ushort t = sg * 32 + lane, column = t / (kStep / kPerThread), first = t % (kStep / kPerThread) * kPerThread;
   const bool live_column = col0 + column < p.output_size;
-  device const float4 *w =
-      reinterpret_cast<device const float4 *>(weights + ulong(live_column ? col0 + column : 0) * K + first);
+  device const vec<W, 4> *w =
+      reinterpret_cast<device const vec<W, 4> *>(weights + ulong(live_column ? col0 + column : 0) * K + first);
   auto a = tensor(input + ulong(first_row) * K, dextents<int, 2>{int(K), kRowsPerSimdgroup}, array<int, 2>{1, int(K)});
   constexpr auto descriptor = matmul2d_descriptor(kRowsPerSimdgroup, kColumns, kStep, false, true, false,
                                                   matmul2d_descriptor::mode::multiply_accumulate);
@@ -193,7 +198,7 @@ inline void project(device bfloat *input, device const float *weights, device T 
   for (ushort i = 0; i < high.get_capacity(); ++i) high[i] = low[i] = 0.0f;
   float4 next[kPerThread / 4];
 #pragma unroll
-  for (ushort j = 0; j < kPerThread / 4; ++j) next[j] = live_column ? w[j] : float4(0);
+  for (ushort j = 0; j < kPerThread / 4; ++j) next[j] = live_column ? float4(w[j]) : float4(0);
   const bool owns_rows = row0 < p.rows;   // uniform per simdgroup
   for (uint step = 0; step < steps; ++step) {
     threadgroup ushort *parts =
@@ -208,7 +213,7 @@ inline void project(device bfloat *input, device const float *weights, device T 
     }
     if (step + 1 < steps && live_column) {
 #pragma unroll
-      for (ushort j = 0; j < kPerThread / 4; ++j) next[j] = w[(step + 1) * (kStep / 4) + j];
+      for (ushort j = 0; j < kPerThread / 4; ++j) next[j] = float4(w[(step + 1) * (kStep / 4) + j]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (owns_rows) {
@@ -241,16 +246,18 @@ static_assert(gguf_float_na::kStep % gguf_float_na::kPerThread == 0 && gguf_floa
               "a thread stages whole float4s of one column");
 
 // Grid (ceil(output_size / 32), ceil(rows / 64)), 128 threads; rows >= 16, input_size a multiple of 32.
-#define GGUF_FLOAT_NA_KERNEL(Name, T)                                                                          \
-  kernel void Name(device bfloat *input [[buffer(0)]], device const float *weights [[buffer(1)]],             \
+#define GGUF_FLOAT_NA_KERNEL(Name, T, W)                                                                       \
+  kernel void Name(device bfloat *input [[buffer(0)]], device const W *weights [[buffer(1)]],                 \
                    device T *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],                 \
                    uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],   \
                    ushort lane [[thread_index_in_simdgroup]]) {                                               \
     threadgroup bfloat stage[2 * gguf_float_na::kBuffer];                                                      \
-    gguf_float_na::project<T>(input, weights, output, p, tg, sg, lane, stage);                                \
+    gguf_float_na::project<T, W>(input, weights, output, p, tg, sg, lane, stage);                             \
   }
-GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16, bfloat)
-GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32, float)
+GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16, bfloat, float)
+GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32, float, float)
+GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16_bw, bfloat, bfloat)
+GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_bw, float, bfloat)
 #undef GGUF_FLOAT_NA_KERNEL
 
 // Prefill FP32 simdgroup_matrix projection with NO K-split and NO barrier:
